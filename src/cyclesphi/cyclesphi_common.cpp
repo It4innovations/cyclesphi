@@ -55,8 +55,12 @@
 // #include "cyclesphi/frame_output_driver.h"
 #include "cycles_xml_bin.h"
 #include "cyclesphi/frame_display_driver.h"
+#include "cyclesphi_ocio.h"
 #include "renderengine_data.h"
 #include "renderengine_tcp.h"
+
+#include <cstddef>
+#include <cstring>
 
 #include <omp.h>
 
@@ -284,6 +288,9 @@ void session_init(FromCL &fromCL, Options &options, int session_id)
     options.display_driver->use_linear2srgb = false;
   }
 #endif
+  // remembered for frames requested with RENDERENGINE_CODEC_LEGACY (see set_display_mode)
+  options.legacy_use_device_buffer = options.display_driver->use_device_buffer;
+  options.legacy_use_linear2srgb = options.display_driver->use_linear2srgb;
 
   //	}
   //	else
@@ -369,6 +376,85 @@ void renderFrame(Options *options)
   options->display_driver->wait();
   // else
   //	options->session->wait();
+}
+
+/* The frame protocol (codec != RENDERENGINE_CODEC_LEGACY) always sends half4 scene linear pixels,
+ * kept on the device when rendering on the GPU. The legacy protocol keeps the configuration
+ * chosen by --gpujpeg/--no-gpujpeg. */
+static void set_display_mode(Options *options, const renderengine_stream_settings &stream)
+{
+  ccl::FrameDisplayDriver *driver = options->display_driver;
+  if (!driver) {
+    return;
+  }
+
+  bool use_device_buffer = options->legacy_use_device_buffer;
+  bool use_linear2srgb = options->legacy_use_linear2srgb;
+  if (stream.codec != RENDERENGINE_CODEC_LEGACY) {
+    use_device_buffer = options->session_params.device.type != ccl::DEVICE_CPU;
+    use_linear2srgb = false;
+  }
+
+  if (driver->use_device_buffer != use_device_buffer || driver->use_linear2srgb != use_linear2srgb)
+  {
+    driver->use_device_buffer = use_device_buffer;
+    driver->use_linear2srgb = use_linear2srgb;
+    driver->d_pixels = nullptr;
+    options->session_samples = 0; /* restart so the new display buffer is filled */
+  }
+}
+
+#define CYCLESPHI_DISPLAY_LUT_SIZE 97
+#define CYCLESPHI_DISPLAY_LUT_LOG2_MIN -16.0f
+#define CYCLESPHI_DISPLAY_LUT_LOG2_MAX 16.0f
+
+static std::string stream_name(const char *s)
+{
+  return std::string(s, strnlen(s, RENDERENGINE_STREAM_NAME_LEN));
+}
+
+/* Server side color management for RENDERENGINE_CODEC_JPEG_DISPLAY: re-bake the OCIO view
+ * transform when the client changes display / view / look (exposure and gamma are per frame). */
+static void update_display_lut(TcpConnection *tcp, const renderengine_stream_settings &stream)
+{
+  static std::string current_key = "\x01";
+
+  const std::string display = stream_name(stream.display);
+  const std::string view = stream_name(stream.view);
+  const std::string look = stream_name(stream.look);
+  const std::string key = display + "|" + view + "|" + look;
+  if (key == current_key) {
+    return;
+  }
+  current_key = key;
+
+  std::vector<float> lut;
+  std::string message;
+  const double t0 = omp_get_wtime();
+  if (cyclesphi_bake_display_lut(display,
+                                 view,
+                                 look,
+                                 CYCLESPHI_DISPLAY_LUT_SIZE,
+                                 CYCLESPHI_DISPLAY_LUT_LOG2_MIN,
+                                 CYCLESPHI_DISPLAY_LUT_LOG2_MAX,
+                                 lut,
+                                 message))
+  {
+    tcp->set_display_lut(lut.data(),
+                         CYCLESPHI_DISPLAY_LUT_SIZE,
+                         CYCLESPHI_DISPLAY_LUT_LOG2_MIN,
+                         CYCLESPHI_DISPLAY_LUT_LOG2_MAX);
+    printf("\nColor management: %s (LUT %d^3 baked in %.0f ms)\n",
+           message.c_str(),
+           CYCLESPHI_DISPLAY_LUT_SIZE,
+           (omp_get_wtime() - t0) * 1000.0);
+  }
+  else {
+    tcp->set_display_lut(nullptr, 0, 0.0f, 0.0f);
+    printf("\nColor management: %s - falling back to the plain sRGB transfer function\n",
+           message.c_str());
+  }
+  fflush(stdout);
 }
 
 struct CyclesphiDataRenderAux {
@@ -530,9 +616,14 @@ int cyclesphi(int ac,
     DEBUG_END_TIME(receive);
 
     try {
+      // stream settings (codec, color management) must not restart the accumulation
+      const renderengine_stream_settings stream_settings = g_renderengine_data_rcv.stream;
+      main_renderengine_data->stream = stream_settings;
+
       // cam_change
-      if (/*renderer == NULL || */ memcmp(
-          main_renderengine_data, &g_renderengine_data_rcv, sizeof(renderengine_data)))
+      if (/*renderer == NULL || */ memcmp(main_renderengine_data,
+                                          &g_renderengine_data_rcv,
+                                          offsetof(renderengine_data, stream)))
       {
         DEBUG_START_TIME(camera);
         memcpy(main_renderengine_data, &g_renderengine_data_rcv, sizeof(renderengine_data));
@@ -709,11 +800,47 @@ int cyclesphi(int ac,
         DEBUG_END_TIME(material);
       }
 
+      set_display_mode(main_options, stream_settings);
+
       /////////////////////////////////////////////////
       DEBUG_START_TIME(render);
       renderFrame(main_options);
       DEBUG_END_TIME(render);
 
+      if (stream_settings.codec != RENDERENGINE_CODEC_LEGACY && main_options->display_driver) {
+        // frame protocol: half4 scene linear -> codec chosen by the client
+        if (stream_settings.codec == RENDERENGINE_CODEC_JPEG_DISPLAY) {
+          update_display_lut(blenderClientTcp, stream_settings);
+        }
+
+        char *frame = main_options->display_driver->d_pixels ?
+                          (char *)main_options->display_driver->d_pixels :
+                          (char *)main_options->display_driver->pixels.data();
+
+        const double t_send0 = omp_get_wtime();
+        blenderClientTcp->send_frame(stream_settings, frame, main_options->width, main_options->height);
+        const double t_send1 = omp_get_wtime();
+
+        static const bool stream_stats = getenv("CYCLESPHI_STREAM_STATS") != nullptr;
+        if (stream_stats) {
+          static double stats_t0 = t_send0, stats_time = 0.0;
+          static int stats_frames = 0;
+          stats_time += t_send1 - t_send0;
+          stats_frames++;
+          if (t_send1 - stats_t0 > 3.0) {
+            printf("\nstream codec %d q %d: %d frames, encode+send %.2f ms/frame\n",
+                   stream_settings.codec,
+                   stream_settings.quality,
+                   stats_frames,
+                   stats_time * 1000.0 / stats_frames);
+            fflush(stdout);
+            stats_t0 = t_send1;
+            stats_time = 0.0;
+            stats_frames = 0;
+          }
+        }
+      }
+      else
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC)
       if (main_options->use_gpujpeg && main_options->display_driver) {
         DEBUG_START_TIME(send_gpujpeg_display);

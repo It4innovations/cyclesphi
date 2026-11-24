@@ -182,6 +182,10 @@ struct Options {
 	//ccl::FrameOutputDriver* output_driver = nullptr;
 	ccl::FrameDisplayDriver* display_driver = nullptr;
 
+	// display driver configuration for the legacy pixel protocol
+	bool legacy_use_device_buffer = false;
+	bool legacy_use_linear2srgb = false;
+
 #if defined(WITH_CLIENT_GPUJPEG) || defined(WITH_CLIENT_HDR_BLOCK_CODEC)
 	bool use_gpujpeg = true;
 #else

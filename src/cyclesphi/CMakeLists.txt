@@ -147,6 +147,11 @@ if(WITH_SPACE_CONVERTER)
   )
 endif()
 
+if(WITH_CYCLES_OPENCOLORIO)
+  # server side color management (cyclesphi_ocio.cpp)
+  list(APPEND LIB bf::dependencies::opencolorio)
+endif()
+
 cycles_external_libraries_append(LIB)
 
 # Common configuration.
@@ -180,9 +185,12 @@ if(WITH_CYCLES_STANDALONE)
   # Application build targets
   set(SRC
       cyclesphi.cpp
-      
+
       cyclesphi_common.cpp
       cyclesphi_common.h
+
+      cyclesphi_ocio.cpp
+      cyclesphi_ocio.h
       
       #frame_output_driver.cpp
       #frame_output_driver.h
@@ -229,6 +237,9 @@ if(WITH_CYCLES_STANDALONE)
         
         cyclesphi_common.cpp
         cyclesphi_common.h    
+
+        cyclesphi_ocio.cpp
+        cyclesphi_ocio.h
         
         #frame_output_driver.cpp
         #frame_output_driver.h
@@ -274,6 +285,9 @@ if(WITH_CYCLES_STANDALONE)
         
         cyclesphi_common.cpp
         cyclesphi_common.h    
+
+        cyclesphi_ocio.cpp
+        cyclesphi_ocio.h
         
         #frame_output_driver.cpp
         #frame_output_driver.h
