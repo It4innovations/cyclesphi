@@ -1,29 +1,16 @@
-Cycles Renderer
-===============
+# CyclesPhi
 
-Cycles is a path tracing renderer focused on interactivity and ease of use, while supporting many production features.
+#### MODIFIED VERSION OF CYCLES PRODUCTION RENDERER FOR EFFICIENT RENDERING ON HPC CLUSTER
 
-https://www.cycles-renderer.org
+We have modified the kernel of the Blender Cycles rendering engine and then extended its capabilities to support the HPC environment.
+We call this version CyclesPhi. This application has been developed at [IT4Innovations National Supercomputing Center](https://www.it4i.cz/).
 
-## Building
+## Acknowledgement
+This work was supported by the SPACE project under grant agreement No 101093441. The project is supported by the European High-Performance Computing Joint Undertaking and its members (including top-up funding by the Ministry of Education, Youth and Sports of the Czech Republic ID: MC2304). 
 
-Cycles can be built as a standalone application or a Hydra render delegate. See [BUILDING.md](BUILDING.md) for instructions.
+This work was also supported by the Ministry of Education, Youth and Sports of the Czech Republic through the e-INFRA CZ (ID:90254).
 
-## Examples
-
-The repository contains example xml scenes which could be used for testing.
-
-Example usage:
-
-    ./cycles scene_monkey.xml
-
-You can also use optional parameters (see `./cycles --help`), like:
-
-    ./cycles --samples 100 --output ./image.png scene_monkey.xml
-
-For the OSL scene you need to enable the OSL shading system:
-
-    ./cycles --shadingsys osl scene_osl_stripes.xml
+We acknowledge EuroHPC Joint Undertaking for awarding us access to Leonardo hosted by CINECA, Italy, MareNostrum 5 hosted by the Barcelona Supercomputing Center (BSC), Spain, and Karolina hosted by IT4Innovations National Supercomputing Center, Czech Republic.
 
 ## Development
 
