@@ -310,6 +310,8 @@ ccl_device_inline void light_sample_to_surface_shadow_ray(
   bool skip_self = true;
   const float3 P = shadow_ray_offset(kg, sd, ls->D, &skip_self);
   shadow_ray_setup(sd, ls, P, ray, skip_self);
+  /* cyclesphi rafi: other ranks know the global object only. */
+  ray->self.object = object_rafi_global(kg, ray->self.object);
 }
 
 /* Create shadow ray towards light sample. */

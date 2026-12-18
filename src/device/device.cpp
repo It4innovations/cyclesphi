@@ -513,6 +513,7 @@ DeviceInfo Device::get_multi_device(const vector<DeviceInfo> &subdevices,
     info.has_guiding &= device.has_guiding;
     info.has_profiling &= device.has_profiling;
     info.has_peer_memory |= device.has_peer_memory;
+    info.use_unified_memory |= device.use_unified_memory;
     info.use_hardware_raytracing |= device.use_hardware_raytracing;
     info.denoisers &= device.denoisers;
   }
@@ -699,8 +700,9 @@ void GPUDevice::move_textures_to_host(size_t size, const size_t headroom, const 
                               (&mem != &image_info);
       const bool is_image = is_texture && (mem.data_height > 1);
 
-      /* Can't move this type of memory. */
-      if (!is_texture || cmem->array) {
+      /* Can't move this type of memory. Managed memory of a unified memory island is spread
+       * over several GPUs and is paged by the CUDA driver itself. */
+      if (!is_texture || cmem->array || cmem->managed || cmem->sparse) {
         continue;
       }
 
@@ -766,8 +768,32 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
 
   const size_t headroom = (is_texture) ? device_image_headroom : device_working_headroom;
 
+  /* cyclesphi: scene memory of a unified memory island is one managed allocation whose chunks
+   * are placed on all GPUs of the island. It does not have to fit into the memory of this GPU
+   * and is not moved to mapped host memory (the CUDA driver pages it when oversubscribed). */
+  bool managed = false;
+  if (mem.use_unified_memory && !mem.move_to_host) {
+    managed = alloc_device_managed_memory(device_pointer, size);
+    if (managed) {
+      mem_alloc_result = true;
+      status = " in managed memory (distributed across GPUs)";
+    }
+  }
+
+  /* cyclesphi rafi: sparse allocation, see device_memory::sparse_ranges. */
+  bool sparse = false;
+  if (!managed && !mem.sparse_ranges.empty() && !mem.move_to_host &&
+      device_sparse_memory.reserve && sparse_device_ordinal() >= 0)
+  {
+    sparse = device_sparse_memory.reserve(sparse_device_ordinal(), size, &device_pointer);
+    if (sparse) {
+      mem_alloc_result = true;
+      status = " reserved in device memory, only the ranges used here are mapped";
+    }
+  }
+
   /* Move textures to host memory if needed. */
-  if (!mem.move_to_host && !is_image && can_map_host) {
+  if (!managed && !sparse && !mem.move_to_host && !is_image && can_map_host) {
     move_textures_to_host(size, headroom, is_texture);
   }
 
@@ -776,11 +802,9 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
   get_device_memory_info(total, free);
 
   /* Allocate in device memory. */
-  if ((!mem.move_to_host && (size + headroom) < free) || (mem.type == MEM_DEVICE_ONLY)) {
-    if (check_managed_memory(mem.global_name())) {
-      mem_alloc_result = alloc_device_managed_memory(device_pointer, size, mem);
-    }
-    else
+  if (!managed && !sparse &&
+      ((!mem.move_to_host && (size + headroom) < free) || (mem.type == MEM_DEVICE_ONLY)))
+  {
     mem_alloc_result = alloc_device(device_pointer, size);
 
     if (mem_alloc_result) {
@@ -840,6 +864,9 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
   /* Insert into map of allocations. */
   const thread_scoped_lock lock(device_mem_map_mutex);
   Mem *cmem = &device_mem_map[&mem];
+  cmem->managed = managed;
+  cmem->sparse = sparse;
+  cmem->sparse_mapped = 0;
   if (shared_pointer != nullptr) {
     /* Replace host pointer with our host allocation. Only works if
      * memory layout is the same and has no pitch padding. Also
@@ -891,10 +918,16 @@ void GPUDevice::generic_free(device_memory &mem)
     }
     map_host_used -= mem.device_size;
   }
+  else if (device_mem_map[&mem].sparse) {
+    device_sparse_memory.free((void *)mem.device_pointer);
+    device_mem_in_use -= device_mem_map[&mem].sparse_mapped;
+  }
   else {
-    /* Free device memory. */
+    /* Free device memory (managed memory of a unified memory island included). */
     free_device((void *)mem.device_pointer);
-    device_mem_in_use -= mem.device_size;
+    if (!device_mem_map[&mem].managed) {
+      device_mem_in_use -= mem.device_size;
+    }
   }
 
   stats.mem_free(mem.device_size);
@@ -904,10 +937,51 @@ void GPUDevice::generic_free(device_memory &mem)
   device_mem_map.erase(device_mem_map.find(&mem));
 }
 
+bool GPUDevice::sparse_map_and_copy(device_memory &mem, Mem &cmem)
+{
+  const size_t memory_size = mem.memory_size();
+  const size_t element_size = (mem.data_size > 0) ? memory_size / mem.data_size : 0;
+  for (const std::pair<size_t, size_t> &range : mem.sparse_ranges) {
+    const size_t offset = min(range.first * element_size, memory_size);
+    const size_t end = min(range.second * element_size, memory_size);
+    if (end <= offset) {
+      continue;
+    }
+    if (!device_sparse_memory.map((void *)mem.device_pointer, offset, end - offset)) {
+      set_error(string_printf("rafi: out of device memory mapping %s", mem.log_name().c_str()));
+      return false;
+    }
+    copy_host_to_device((char *)mem.device_pointer + offset,
+                        (char *)mem.host_pointer + offset,
+                        end - offset);
+  }
+  const size_t mapped = device_sparse_memory.mapped_size((void *)mem.device_pointer);
+  if (mapped != cmem.sparse_mapped) {
+    device_mem_in_use += mapped - cmem.sparse_mapped;
+    cmem.sparse_mapped = mapped;
+    LOG_DEBUG << "Buffer " << mem.log_name() << ": "
+              << string_human_readable_size(mapped) << " of "
+              << string_human_readable_size(memory_size) << " mapped in device memory";
+  }
+  return true;
+}
+
 void GPUDevice::generic_copy_to(device_memory &mem)
 {
   if (!mem.host_pointer || !mem.device_pointer) {
     return;
+  }
+
+  /* cyclesphi rafi: sparse allocation, only its ranges are mapped and copied. */
+  {
+    thread_scoped_lock lock(device_mem_map_mutex);
+    auto it = device_mem_map.find(&mem);
+    if (it != device_mem_map.end() && it->second.sparse) {
+      Mem &cmem = it->second;
+      lock.unlock();
+      sparse_map_and_copy(mem, cmem);
+      return;
+    }
   }
 
   /* If not host mapped, the current device only uses device memory allocated by backend
@@ -925,6 +999,9 @@ bool GPUDevice::is_shared(const void *shared_pointer,
   return (shared_pointer && device_pointer &&
           (device_ptr)shared_to_device_pointer(shared_pointer) == device_pointer);
 }
+
+/* cyclesphi rafi: set by the rafi exchange. */
+DeviceSparseMemory device_sparse_memory;
 
 /* DeviceInfo */
 

@@ -13,6 +13,9 @@
 #include "util/string.h"
 #include "util/types.h"
 #include "util/types_image.h"
+#include "util/vector.h"
+
+#include <utility>
 
 CCL_NAMESPACE_BEGIN
 
@@ -248,6 +251,13 @@ class device_memory {
   /* reference counter for shared_pointer */
   int shared_counter;
   bool move_to_host = false;
+  /* cyclesphi: set by the multi device while the owner GPU of a unified memory island
+   * allocates this memory for the whole island (managed memory, distributed across GPUs). */
+  bool use_unified_memory = false;
+  /* cyclesphi rafi: element ranges [first, second) used on this device. When set, a GPU device
+   * that supports it reserves the whole address range but maps and copies only these ranges
+   * (Device::sparse_memory), for the object arrays split across the ranks. */
+  vector<std::pair<size_t, size_t>> sparse_ranges;
 
   virtual ~device_memory();
 

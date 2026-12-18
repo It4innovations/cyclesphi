@@ -52,6 +52,7 @@ set(SRC_HEADERS
   path_trace_work.h
   path_trace_work_cpu.h
   path_trace_work_gpu.h
+  rafi_exchange.h
   render_scheduler.h
   shader_eval.h
   work_balancer.h
@@ -69,6 +70,13 @@ set(LIB
   PRIVATE bf::dependencies::optional::openimagedenoise
   PRIVATE bf::dependencies::optional::openpgl
 )
+
+# cyclesphi rafi: the MPI implementation of integrator/rafi_exchange.h.
+if(WITH_CYCLES_RAFI)
+  list(APPEND SRC rafi_exchange_mpi.cpp)
+  list(APPEND LIB PUBLIC cycles_rafi_comm)
+  add_definitions(-DWITH_CYCLES_RAFI)
+endif()
 
 include_directories(${INC})
 include_directories(SYSTEM ${INC_SYS})

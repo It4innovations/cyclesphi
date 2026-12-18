@@ -4,12 +4,15 @@
 
 #include "integrator/path_trace.h"
 
+#include <algorithm>
+
 #include "device/cpu/device.h"
 #include "device/device.h"
 
 #include "integrator/pass_accessor.h"
 #include "integrator/path_trace_display.h"
 #include "integrator/path_trace_tile.h"
+#include "integrator/rafi_exchange.h"
 #include "integrator/render_scheduler.h"
 
 #include "scene/pass.h"
@@ -194,6 +197,11 @@ void PathTrace::render_pipeline(RenderWork render_work)
 
   render_scheduler_.report_work_begin(render_work);
 
+  /* cyclesphi rafi: a render of all ranks begins with the first work of the tile. */
+  if (RafiExchange::active() && render_work.init_render_buffers) {
+    RafiExchange::get()->begin_epoch();
+  }
+
   init_render_buffers(render_work);
 
   rebalance(render_work);
@@ -237,6 +245,11 @@ void PathTrace::render_pipeline(RenderWork render_work)
     return;
   }
 
+  /* cyclesphi rafi: the samples of all ranks into the tile, before it is denoised and written. */
+  if (RafiExchange::active() && render_work.tile.write) {
+    rafi_reduce_render_buffers();
+  }
+
   denoise(render_work);
   if (render_cancel_.is_requested) {
     return;
@@ -253,6 +266,44 @@ void PathTrace::render_pipeline(RenderWork render_work)
   progress_update_if_needed(render_work);
 
   finalize_full_buffer_on_disk(render_work);
+}
+
+/* cyclesphi rafi: every rank rendered the image rows y % size == rank (KernelIntegrator rafi_rank
+ * and rafi_size, integrator_init_from_camera()), with all the samples of those pixels. Sum the
+ * render buffers of all ranks, with the rows of the other ranks zeroed first: every pixel then has
+ * the passes of the rank that rendered it, exactly as a single GPU would have them. The rows of
+ * the other ranks are never written by the kernels of this rank, so the progressive renders of
+ * the ANARI device (one render per frame, accumulating) stay correct: they are zeroed again
+ * before the next sum. Collective: every rank calls it at the end of every render, which is also
+ * the barrier after which no rank forwards rays of this render. */
+void PathTrace::rafi_reduce_render_buffers()
+{
+  RafiExchange *exchange = RafiExchange::get();
+  exchange->end_epoch();
+
+  if (path_trace_works_.size() != 1) {
+    LOG_ERROR << "rafi: expected one device per rank, not " << path_trace_works_.size();
+  }
+  PathTraceWork *work = path_trace_works_[0].get();
+  work->copy_render_buffers_from_device();
+  RenderBuffers *buffers = work->get_render_buffers();
+  const BufferParams &params = buffers->params;
+  float *data = buffers->buffer.data();
+  const size_t row_size = size_t(params.width) * size_t(params.pass_stride);
+  const int rank = exchange->rank(), size = exchange->size();
+
+  for (int j = 0; j < params.height; j++) {
+    const int y = params.full_y + j;
+    if (((y % size) + size) % size != rank) {
+      std::fill(data + size_t(j) * row_size, data + size_t(j + 1) * row_size, 0.0f);
+    }
+  }
+  exchange->allreduce_sum(data, row_size * size_t(params.height));
+
+  work->copy_render_buffers_to_device();
+
+  LOG_INFO << "rafi: render buffers of " << size << " ranks summed ("
+           << render_scheduler_.get_num_rendered_samples() << " samples)";
 }
 
 void PathTrace::render_init_kernel_execution()

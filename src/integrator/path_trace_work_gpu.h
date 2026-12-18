@@ -29,6 +29,8 @@ class PathTraceWorkGPU : public PathTraceWork {
                    DeviceScene *device_scene,
                    const bool *cancel_requested_flag);
 
+  ~PathTraceWorkGPU() override;
+
   void alloc_work_memory() override;
   void init_execution() override;
 
@@ -175,6 +177,41 @@ class PathTraceWorkGPU : public PathTraceWork {
    * the size of the integrator_state_ buffer so can avoid iterating over the
    * full buffer. */
   int max_active_main_path_index_;
+
+  /* cyclesphi rafi: data-parallel rendering with ray forwarding between MPI ranks
+   * (integrator/rafi_exchange.h, kernel/integrator/rafi.h). */
+  bool use_rafi() const;
+  void rafi_alloc();
+  void rafi_intersect_closest(device_ptr d_path_index, const int work_size);
+  void rafi_intersect_shadow(device_ptr d_path_index, const int work_size);
+  /* MERGE and FINISH of the request in `slot` (0 closest, 1 shadow) when its results are there
+   * (or after waiting for them with `block`). Returns true when it enqueued them. */
+  bool rafi_finish(const int slot, const bool block);
+
+  /* The rays of a request are in the exchange while the render thread goes on with other kernels
+   * (their paths wait in the RAFI_PENDING_* states), one request per slot: 0 for closest, 1 for
+   * shadow rays. */
+  struct RafiSlot {
+    RafiSlot(Device *device);
+    /* Outgoing rays, one per path of the intersection kernel. */
+    device_only_memory<RafiRay> rays;
+    /* Results of the other ranks (RafiClosestResult or RafiShadowResult), (ranks - 1) * max paths. */
+    device_only_memory<char> results;
+    /* Results of each ray: first result (head, per ray) and next result (per result), as
+     * index + 1, 0 ends the list. */
+    device_only_memory<int> head;
+    device_only_memory<int> next;
+    int size = 0;
+    bool pending = false;
+  };
+  RafiSlot rafi_slots_[2];
+  /* Closest hit so far, per path. */
+  device_only_memory<RafiHit> rafi_best_;
+  bool rafi_registered_ = false;
+  /* Statistics. */
+  double rafi_exchange_time_ = 0.0;
+  size_t rafi_num_closest_ = 0;
+  size_t rafi_num_shadow_ = 0;
 };
 
 CCL_NAMESPACE_END

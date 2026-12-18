@@ -58,6 +58,12 @@ if(WITH_ZFP_LOADER)
   )
 endif()
 
+# cyclesphi rafi: `cycles --rafi` (one MPI rank per GPU).
+if(WITH_CYCLES_RAFI)
+  list(APPEND LIB cycles_rafi_comm)
+  add_definitions(-DWITH_CYCLES_RAFI)
+endif()
+
 cycles_external_libraries_append(LIB)
 
 # Common configuration.
@@ -104,6 +110,13 @@ if(WITH_CYCLES_STANDALONE)
   unset(SRC)
 
   target_link_libraries(cycles PRIVATE ${LIB})
+
+  if(WITH_CYCLES_RAFI AND UNIX AND NOT APPLE)
+    # cuew defines the CUDA driver API (cuDeviceGetCount, ...) as function-pointer variables.
+    # libopen-pal of a CUDA-aware MPI imports the real driver functions by the same names, so the
+    # linker would export the variables and MPI/OIDN calls would jump into data. Keep them local.
+    target_link_options(cycles PRIVATE "LINKER:--exclude-libs,libextern_cuew.a")
+  endif()
 
   if(APPLE)
     if(WITH_CYCLES_STANDALONE_GUI)

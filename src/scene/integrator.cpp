@@ -213,6 +213,12 @@ void Integrator::device_update(Device *device, DeviceScene *dscene, Scene *scene
 
   KernelIntegrator *kintegrator = &dscene->data.integrator;
 
+  /* cyclesphi rafi: the image rows of this rank (one MPI rank per GPU). */
+  kintegrator->rafi_rank = (device->info.rafi_size > 1) ? device->info.rafi_rank : 0;
+  kintegrator->rafi_size = (device->info.rafi_size > 1) ? device->info.rafi_size : 1;
+  /* rafi_proxy_base is written by the object manager. */
+  kintegrator->rafi_pad2 = 0;
+
   device_free(device, dscene);
 
   /* integrator parameters */

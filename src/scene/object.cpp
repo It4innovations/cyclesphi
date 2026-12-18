@@ -5,6 +5,11 @@
 #include "scene/object.h"
 
 #include "device/device.h"
+#include "device/queue.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
 #include "kernel/types.h"
 #include "scene/camera.h"
 #include "scene/curves.h"
@@ -806,8 +811,13 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
   state.scene = scene;
   state.queue_start_object = 0;
 
-  state.objects = dscene->objects.alloc(scene->objects.size());
-  state.object_flag = dscene->object_flag.alloc(scene->objects.size());
+  /* cyclesphi rafi: room for the proxy objects after the objects (rafi_update_split()). */
+  const size_t num_proxies = rafi_split_objects_ ? size_t(rafi_num_proxies) : 0;
+  state.objects = dscene->objects.alloc(scene->objects.size() + num_proxies);
+  state.object_flag = dscene->object_flag.alloc(scene->objects.size() + num_proxies);
+  if (num_proxies) {
+    std::fill_n(state.object_flag + scene->objects.size(), num_proxies, 0u);
+  }
   state.object_motion = nullptr;
   state.object_motion_pass = nullptr;
 
@@ -861,6 +871,9 @@ void ObjectManager::device_update_transforms(DeviceScene *dscene, Scene *scene, 
     return;
   }
 
+  if (rafi_split_objects_) {
+    rafi_update_split(nullptr, dscene, scene);
+  }
   dscene->objects.copy_to_device_if_modified();
   if (state.need_motion == Scene::MOTION_PASS ||
       state.need_motion == Scene::MOTION_PASS_INTERACTIVE)
@@ -951,6 +964,27 @@ void ObjectManager::device_update(Device *device,
       }
     }
   }
+
+  /* cyclesphi rafi: proxy object slots, two per path state of the integrator (the same count as
+   * PathTraceWorkGPU's, CUDA/OptiX: DeviceQueue::num_concurrent_states() does not depend on the
+   * state size). */
+  rafi_rank_ = device->info.rafi_rank;
+  rafi_num_proxies = 0;
+  if (rafi_split_objects_) {
+    unique_ptr<DeviceQueue> queue = device->gpu_queue_create();
+    if (queue) {
+      rafi_num_proxies = 2 * queue->num_concurrent_states(0);
+    }
+    if (rafi_num_proxies <= 0) {
+      rafi_split_objects_ = false;
+    }
+  }
+  if (!rafi_split_objects_) {
+    rafi_num_proxies = 0;
+    dscene->objects.sparse_ranges.clear();
+    dscene->object_rafi_template.sparse_ranges.clear();
+  }
+  dscene->data.integrator.rafi_proxy_base = rafi_split_objects_ ? int(scene->objects.size()) : 0;
 
   {
     /* set object transform matrices, before applying static transforms */
@@ -1162,6 +1196,12 @@ void ObjectManager::device_update_geom_offsets(Device * /*unused*/,
     }
   }
 
+  /* cyclesphi rafi: the attribute offsets decide which objects can use a template object. */
+  if (rafi_split_objects_) {
+    rafi_update_split(nullptr, dscene, scene);
+    update = true;
+  }
+
   if (update) {
     dscene->objects.copy_to_device();
   }
@@ -1317,6 +1357,249 @@ string ObjectManager::get_cryptomatte_assets(Scene *scene)
   }
   manifest[manifest.size() - 1] = '}';
   return manifest;
+}
+
+/* cyclesphi rafi: the KernelObject array split across the ranks.
+ *
+ * The KernelObject array (256 bytes per object, 8.7 GiB for the 36 million instances of Moana)
+ * is the largest array of an instanced scene. Each rank keeps only the KernelObjects it needs:
+ * those of its part of the scene (the objects in its top level structure) and those resident on
+ * every rank. A hit on another rank's object comes back with the members of its KernelObject
+ * that differ between the instances of a geometry (RafiObjectRecord), and the rank of the path
+ * rebuilds the KernelObject from the template object of the geometry in a proxy slot
+ * (kernel/integrator/rafi.h).
+ *
+ * Resident on every rank: objects of replicated geometry (lights, volumes, SSS and shaders that
+ * trace rays, since those are traced locally), objects whose shading may be evaluated for a hit
+ * that is not a closest hit (emission for light sampling and MIS, transparent shadows, true
+ * displacement), one template object per geometry, and every object whose KernelObject differs
+ * from its template in a member that is not in the record.
+ *
+ * The objects are ordered so that the objects resident everywhere come first and the objects
+ * of each rank follow in one block per rank. The device array reserves the whole address range
+ * and maps memory only to the ranges resident on this rank and to the proxy slots
+ * (device_memory::sparse_ranges, CUDA virtual memory management). */
+
+static bool rafi_geometry_resident_everywhere(const Geometry *geom)
+{
+  if (geom == nullptr || geom->is_light()) {
+    return true;
+  }
+  for (const Node *node : geom->get_used_shaders()) {
+    const Shader *shader = static_cast<const Shader *>(node);
+    if (shader->emission_sampling != EMISSION_SAMPLING_NONE || shader->has_volume ||
+        shader->has_surface_bssrdf || shader->has_surface_raytrace ||
+        shader->has_surface_transparent ||
+        (shader->has_displacement && shader->get_displacement_method() != DISPLACE_BUMP))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ObjectManager::rafi_order_objects(Device *device, Scene *scene)
+{
+  rafi_split_objects_ = false;
+  const char *env = getenv("CYCLES_RAFI_SPLIT_OBJECTS");
+  if ((env && atoi(env) == 0) || !device->info.use_rafi || device->info.rafi_size <= 1 ||
+      device_sparse_memory.reserve == nullptr || scene->need_motion() != Scene::MOTION_NONE)
+  {
+    for (Object *object : scene->objects) {
+      object->rafi_everywhere = true;
+      object->rafi_template = nullptr;
+    }
+    return;
+  }
+
+  /* Template object per geometry: its first object of the split. */
+  std::unordered_map<const Geometry *, Object *> templates;
+  std::unordered_map<const Geometry *, bool> everywhere;
+  size_t num_split = 0;
+  for (Object *object : scene->objects) {
+    const Geometry *geom = object->get_geometry();
+    auto it = everywhere.find(geom);
+    if (it == everywhere.end()) {
+      it = everywhere.emplace(geom, rafi_geometry_resident_everywhere(geom)).first;
+    }
+    object->rafi_everywhere = (object->rafi_owner < 0) || it->second;
+    object->rafi_template = nullptr;
+    if (!object->rafi_everywhere) {
+      auto t = templates.find(geom);
+      if (t == templates.end()) {
+        templates.emplace(geom, object);
+        object->rafi_everywhere = true;
+      }
+      else {
+        object->rafi_template = t->second;
+        num_split++;
+      }
+    }
+  }
+  if (num_split == 0) {
+    return;
+  }
+  rafi_split_objects_ = true;
+
+  /* Objects resident everywhere first, then a block per rank; stable, so that the order is the
+   * same on every rank. */
+  const size_t num_objects = scene->objects.size();
+  vector<size_t> order(num_objects);
+  for (size_t i = 0; i < num_objects; i++) {
+    order[i] = i;
+  }
+  auto key = [&](const size_t i) {
+    const Object *object = scene->objects[i];
+    return object->rafi_everywhere ? -1 : object->rafi_owner;
+  };
+  std::stable_sort(
+      order.begin(), order.end(), [&](const size_t a, const size_t b) { return key(a) < key(b); });
+  bool changed = false;
+  for (size_t i = 0; i < num_objects; i++) {
+    changed |= order[i] != i;
+  }
+  if (changed) {
+    vector<unique_ptr<Object>> objects(num_objects);
+    for (size_t i = 0; i < num_objects; i++) {
+      objects[i] = scene->objects.steal(i);
+    }
+    for (size_t i = 0; i < num_objects; i++) {
+      scene->objects.replace(i, std::move(objects[order[i]]));
+    }
+    /* The object indices change. */
+    tag_update(scene, OBJECT_ADDED);
+  }
+}
+
+/* KernelObject members that a proxy takes from the template object; the others come with the
+ * hit (RafiObjectRecord). */
+static bool rafi_kernel_object_matches_template(const KernelObject &a,
+                                                const KernelObject &b,
+                                                std::map<string, size_t> *mismatch_counts)
+{
+  /* The first member that differs, counted for the log. */
+  int field = 0;
+#define RAFI_SAME(member) \
+  if (memcmp(&a.member, &b.member, sizeof(a.member)) != 0) { \
+    if (mismatch_counts) { \
+      (*mismatch_counts)[#member]++; \
+    } \
+    return false; \
+  } \
+  field++;
+  RAFI_SAME(volume_density)
+  RAFI_SAME(dupli_generated)
+  RAFI_SAME(dupli_uv)
+  RAFI_SAME(num_geom_steps)
+  RAFI_SAME(num_tfm_steps)
+  RAFI_SAME(numverts)
+  RAFI_SAME(numprims)
+  RAFI_SAME(motion_offset)
+  RAFI_SAME(position_offset)
+  RAFI_SAME(normal_offset)
+  RAFI_SAME(cryptomatte_asset)
+  RAFI_SAME(shadow_terminator_shading_offset)
+  RAFI_SAME(shadow_terminator_geometry_offset)
+  RAFI_SAME(ao_distance)
+  RAFI_SAME(lightgroup)
+  RAFI_SAME(visibility)
+  RAFI_SAME(primitive_type)
+  RAFI_SAME(velocity_scale)
+  RAFI_SAME(light_set_membership)
+  RAFI_SAME(receiver_light_set)
+  RAFI_SAME(shadow_set_membership)
+  RAFI_SAME(blocker_shadow_set)
+#undef RAFI_SAME
+  (void)field;
+  return true;
+}
+
+void ObjectManager::rafi_update_split(Device * /*device*/, DeviceScene *dscene, Scene *scene)
+{
+  const size_t num_objects = scene->objects.size();
+  const size_t num_proxies = size_t(rafi_num_proxies);
+  const KernelObject *kobjects = dscene->objects.data();
+  if (kobjects == nullptr || dscene->objects.size() < num_objects + num_proxies) {
+    return;
+  }
+
+  /* Resident objects of this rank. */
+  uint *resident = dscene->object_rafi_resident.alloc((num_objects + 31) / 32);
+  std::fill_n(resident, (num_objects + 31) / 32, 0u);
+  int *templates = dscene->object_rafi_template.alloc(num_objects);
+  size_t num_resident = 0, num_everywhere = 0, num_mismatch = 0;
+  std::map<string, size_t> mismatch_counts;
+  for (size_t i = 0; i < num_objects; i++) {
+    const Object *object = scene->objects[i];
+    bool is_resident = object->rafi_everywhere || object->rafi_template == nullptr;
+    num_everywhere += is_resident;
+    templates[i] = int(i);
+    if (!is_resident) {
+      const int t = object->rafi_template->index;
+      templates[i] = t;
+      if (!rafi_kernel_object_matches_template(kobjects[i], kobjects[t], &mismatch_counts)) {
+        /* Every rank sees the same mismatch: resident everywhere. */
+        is_resident = true;
+        num_mismatch++;
+      }
+      else if (object->rafi_owner == rafi_rank_) {
+        is_resident = true;
+      }
+    }
+    if (is_resident) {
+      resident[i / 32] |= 1u << (i % 32);
+      num_resident++;
+    }
+  }
+
+  /* Contiguous runs of resident objects, and the proxy slots. */
+  vector<std::pair<size_t, size_t>> ranges;
+  for (size_t i = 0; i < num_objects;) {
+    if (!((resident[i / 32] >> (i % 32)) & 1)) {
+      i++;
+      continue;
+    }
+    size_t j = i + 1;
+    while (j < num_objects && ((resident[j / 32] >> (j % 32)) & 1)) {
+      j++;
+    }
+    ranges.emplace_back(i, j);
+    i = j;
+  }
+  dscene->object_rafi_template.sparse_ranges = ranges;
+  ranges.emplace_back(num_objects, num_objects + num_proxies);
+  /* A sparse allocation maps the ranges that are new at the next copy (they only grow while it
+   * lives). */
+  dscene->objects.sparse_ranges = ranges;
+
+  int *global = dscene->object_rafi_global.alloc(max(num_proxies, size_t(2)));
+  std::fill_n(global, dscene->object_rafi_global.size(), int(OBJECT_NONE));
+
+  dscene->object_rafi_resident.copy_to_device();
+  dscene->object_rafi_template.copy_to_device();
+  dscene->object_rafi_global.copy_to_device();
+
+  LOG_INFO << "rafi: rank " << rafi_rank_ << ": " << num_resident << " of " << num_objects
+           << " objects resident (" << num_everywhere << " on every rank, " << num_mismatch
+           << " differ from their template), " << ranges.size() - 1 << " ranges, "
+           << num_proxies << " proxy slots";
+  if (rafi_rank_ == 0 && !mismatch_counts.empty()) {
+    string text;
+    for (const auto &it : mismatch_counts) {
+      text += string_printf(" %s:%zu", it.first.c_str(), it.second);
+    }
+    fprintf(stderr, "rafi: KernelObject members that differ from the template:%s\n", text.c_str());
+  }
+  if (rafi_rank_ == 0) {
+    fprintf(stderr,
+            "rafi: objects split: rank 0 keeps %zu of %zu KernelObjects (%zu on every rank, %zu "
+            "differ from their template), %zu proxy slots\n",
+            num_resident,
+            num_objects,
+            num_everywhere,
+            num_mismatch,
+            num_proxies);
+  }
 }
 
 CCL_NAMESPACE_END

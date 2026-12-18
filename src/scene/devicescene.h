@@ -44,6 +44,10 @@ class DeviceScene {
   device_vector<DecomposedTransform> object_motion;
   device_vector<uint> object_flag;
   device_vector<uint> object_prim_offset;
+  /* cyclesphi rafi: objects split across the ranks, see ObjectManager::rafi_update(). */
+  device_vector<uint> object_rafi_resident;
+  device_vector<int> object_rafi_template;
+  device_vector<int> object_rafi_global;
 
   /* cameras */
   device_vector<DecomposedTransform> camera_motion;

@@ -522,11 +522,37 @@ ccl_device_inline void integrator_state_copy_only(KernelGlobals kg,
 #  undef KERNEL_STRUCT_VOLUME_STACK_SIZE
 }
 
+/* cyclesphi rafi: the proxy object slots of a path are indexed by the path state
+ * (kernel/integrator/rafi.h). A path whose last hit is a proxy object and that moves to another
+ * state (compaction, shadow catcher split) takes a copy of the proxy to a slot of the new state;
+ * the old slots belong to the next path of the old state. */
+ccl_device_inline void integrator_state_rafi_move_proxy(KernelGlobals kg,
+                                                        ConstIntegratorState to_state)
+{
+  const int base = kernel_data.integrator.rafi_proxy_base;
+  const int object = INTEGRATOR_STATE(to_state, isect, object);
+  if (base == 0 || object == OBJECT_NONE || object < base) {
+    return;
+  }
+  const int proxy = base + 2 * int(to_state);
+  if (proxy == object) {
+    return;
+  }
+  ccl_global KernelObject *objects = (ccl_global KernelObject *)kernel_data_array(objects);
+  ccl_global uint *object_flag = (ccl_global uint *)kernel_data_array(object_flag);
+  ccl_global int *object_global = (ccl_global int *)kernel_data_array(object_rafi_global);
+  objects[proxy] = objects[object];
+  object_flag[proxy] = object_flag[object];
+  object_global[proxy - base] = object_global[object - base];
+  INTEGRATOR_STATE_WRITE(to_state, isect, object) = proxy;
+}
+
 ccl_device_inline void integrator_state_move(KernelGlobals kg,
                                              ConstIntegratorState to_state,
                                              ConstIntegratorState state)
 {
   integrator_state_copy_only(kg, to_state, state);
+  integrator_state_rafi_move_proxy(kg, to_state);
 
   INTEGRATOR_STATE_WRITE(state, path, queued_kernel) = 0;
 
@@ -627,6 +653,7 @@ ccl_device_inline IntegratorState integrator_state_shadow_catcher_split(KernelGl
       &kernel_integrator_state.next_main_path_index[0], 1);
 
   integrator_state_copy_only(kg, to_state, state);
+  integrator_state_rafi_move_proxy(kg, to_state);
 #else
   IntegratorStateCPU *ccl_restrict to_state = state + 1;
 

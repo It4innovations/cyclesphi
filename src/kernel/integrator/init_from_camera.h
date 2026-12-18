@@ -80,6 +80,16 @@ ccl_device bool integrator_init_from_camera(KernelGlobals kg,
     /* Initialize path state to give basic buffer access and allow early outputs. */
     path_state_init(state, tile, x, y);
 
+    /* cyclesphi rafi: with one MPI rank per GPU every rank renders the image rows
+     * y % rafi_size == rafi_rank; the render buffers of all ranks are summed at the end of every
+     * render (PathTrace::rafi_reduce_render_buffers()). */
+    if (kernel_data.integrator.rafi_size > 1) {
+      const int size = kernel_data.integrator.rafi_size;
+      if (((y % size) + size) % size != kernel_data.integrator.rafi_rank) {
+        return false;
+      }
+    }
+
     /* Check whether the pixel has converged and should not be sampled anymore. */
     if (!film_need_sample_pixel(kg, state, render_buffer)) {
       return false;

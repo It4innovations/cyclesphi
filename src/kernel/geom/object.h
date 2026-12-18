@@ -509,4 +509,16 @@ ccl_device_inline void bvh_instance_pop(const ccl_private Ray *ray,
   *idir = bvh_inverse_direction(*dir);
 }
 
+/* cyclesphi rafi: with the objects split across the ranks, a hit on an object of another rank
+ * uses a proxy object slot (kernel/integrator/rafi.h). The global object of `object`, for rays
+ * that other ranks trace (their self-intersection test). */
+ccl_device_inline int object_rafi_global(KernelGlobals kg, const int object)
+{
+  const int base = kernel_data.integrator.rafi_proxy_base;
+  if (base > 0 && object != OBJECT_NONE && object >= base) {
+    return kernel_data_fetch(object_rafi_global, object - base);
+  }
+  return object;
+}
+
 CCL_NAMESPACE_END

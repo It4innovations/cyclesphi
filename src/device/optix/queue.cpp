@@ -89,6 +89,14 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
     set_launch_param(offsetof(KernelParamsOptiX, shader_eval_offset), sizeof(int32_t), 3);
   }
 
+  /* cyclesphi rafi: (path_index_array, rays, results, work_size). */
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL ||
+      kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL)
+  {
+    set_launch_param(offsetof(KernelParamsOptiX, rafi_rays), sizeof(device_ptr), 1);
+    set_launch_param(offsetof(KernelParamsOptiX, rafi_results), sizeof(device_ptr), 2);
+  }
+
   if (kernel == DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA) {
     set_launch_param(offsetof(KernelParamsOptiX, num_tiles), sizeof(int32_t), 1);
     set_launch_param(offsetof(KernelParamsOptiX, render_buffer), sizeof(device_ptr), 2);
@@ -163,6 +171,17 @@ bool OptiXDeviceQueue::enqueue(DeviceKernel kernel,
       pipeline = optix_device->pipelines[PIP_INTERSECT];
       sbt_params.raygenRecord = sbt_data_ptr +
                                 PG_RGEN_INTERSECT_DEDICATED_LIGHT * sizeof(SbtRecord);
+      break;
+
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL:
+      pipeline = optix_device->pipelines[PIP_INTERSECT];
+      sbt_params.raygenRecord = sbt_data_ptr +
+                                PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL * sizeof(SbtRecord);
+      break;
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL:
+      pipeline = optix_device->pipelines[PIP_INTERSECT];
+      sbt_params.raygenRecord = sbt_data_ptr +
+                                PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL * sizeof(SbtRecord);
       break;
 
     case DEVICE_KERNEL_SHADER_EVAL_DISPLACE:

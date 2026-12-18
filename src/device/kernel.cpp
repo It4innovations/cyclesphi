@@ -35,13 +35,24 @@ bool device_kernel_has_intersection(DeviceKernel kernel)
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_VOLUME_STACK ||
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_DEDICATED_LIGHT ||
           kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_MNEE ||
-          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE);
+          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SURFACE_RAYTRACE ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_REMOTE ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_REMOTE);
 }
 
 bool device_kernel_has_gpu_function(DeviceKernel kernel)
 {
+  /* The rafi LOCAL and REMOTE kernels only exist as OptiX ray generation programs. */
   return !(kernel == DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL ||
-           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING);
+           kernel == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_REMOTE ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL ||
+           kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_REMOTE);
 }
 
 const char *device_kernel_as_string(DeviceKernel kernel)
@@ -66,6 +77,10 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "integrator_intersect_mnee";
     case DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING:
       return "integrator_shadow_path_mnee_pending";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST:
+      return "integrator_rafi_pending_closest";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW:
+      return "integrator_rafi_pending_shadow";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_BACKGROUND:
       return "integrator_shade_background";
     case DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE:
@@ -114,6 +129,22 @@ const char *device_kernel_as_string(DeviceKernel kernel)
       return "integrator_reset";
     case DEVICE_KERNEL_INTEGRATOR_SHADOW_CATCHER_COUNT_POSSIBLE_SPLITS:
       return "integrator_shadow_catcher_count_possible_splits";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL:
+      return "integrator_rafi_intersect_closest_local";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_REMOTE:
+      return "integrator_rafi_intersect_closest_remote";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_MERGE:
+      return "integrator_rafi_intersect_closest_merge";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_FINISH:
+      return "integrator_rafi_intersect_closest_finish";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL:
+      return "integrator_rafi_intersect_shadow_local";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_REMOTE:
+      return "integrator_rafi_intersect_shadow_remote";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_MERGE:
+      return "integrator_rafi_intersect_shadow_merge";
+    case DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_FINISH:
+      return "integrator_rafi_intersect_shadow_finish";
 
     /* Shader evaluation. */
     case DEVICE_KERNEL_SHADER_EVAL_DISPLACE:

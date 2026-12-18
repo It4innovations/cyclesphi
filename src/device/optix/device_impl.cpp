@@ -105,6 +105,14 @@ OptiXDevice::~OptiXDevice()
 
   free_bvh_memory_delayed();
 
+  /* cyclesphi rafi. */
+  if (rafi_stream) {
+    cuStreamDestroy(rafi_stream);
+  }
+  if (rafi_launch_params) {
+    cuMemFree(rafi_launch_params);
+  }
+
   sbt_data.free();
   image_info.free();
   launch_params.free();
@@ -561,6 +569,23 @@ bool OptiXDevice::load_kernels(const uint kernel_features)
   group_descs[PG_RGEN_INTERSECT_DEDICATED_LIGHT].raygen.module = optix_module;
   group_descs[PG_RGEN_INTERSECT_DEDICATED_LIGHT].raygen.entryFunctionName =
       "__raygen__kernel_optix_integrator_intersect_dedicated_light";
+  /* cyclesphi rafi. */
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL].raygen.module = optix_module;
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL].raygen.entryFunctionName =
+      "__raygen__kernel_optix_integrator_rafi_intersect_closest_local";
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE].raygen.module = optix_module;
+  group_descs[PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE].raygen.entryFunctionName =
+      "__raygen__kernel_optix_integrator_rafi_intersect_closest_remote";
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL].raygen.module = optix_module;
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL].raygen.entryFunctionName =
+      "__raygen__kernel_optix_integrator_rafi_intersect_shadow_local";
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE].kind = OPTIX_PROGRAM_GROUP_KIND_RAYGEN;
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE].raygen.module = optix_module;
+  group_descs[PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE].raygen.entryFunctionName =
+      "__raygen__kernel_optix_integrator_rafi_intersect_shadow_remote";
   group_descs[PG_MISS].kind = OPTIX_PROGRAM_GROUP_KIND_MISS;
   group_descs[PG_MISS].miss.module = optix_module;
   group_descs[PG_MISS].miss.entryFunctionName = "__miss__kernel_optix_miss";
@@ -855,6 +880,10 @@ bool OptiXDevice::load_kernels(const uint kernel_features)
     pipeline_groups.push_back(groups[PG_RGEN_INTERSECT_SUBSURFACE]);
     pipeline_groups.push_back(groups[PG_RGEN_INTERSECT_VOLUME_STACK]);
     pipeline_groups.push_back(groups[PG_RGEN_INTERSECT_DEDICATED_LIGHT]);
+    pipeline_groups.push_back(groups[PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL]);
+    pipeline_groups.push_back(groups[PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE]);
+    pipeline_groups.push_back(groups[PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL]);
+    pipeline_groups.push_back(groups[PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE]);
     pipeline_groups.push_back(groups[PG_MISS]);
     pipeline_groups.push_back(groups[PG_HITD]);
     pipeline_groups.push_back(groups[PG_HITS]);
@@ -895,12 +924,16 @@ bool OptiXDevice::load_kernels(const uint kernel_features)
         pipelines[PIP_INTERSECT], pipeline_groups, trace_css);
 
     /* Calculate continuation stack size based on the maximum of all ray generation stack sizes. */
-    const unsigned int css =
-        std::max(stack_size[PG_RGEN_INTERSECT_CLOSEST].cssRG,
-                 std::max(stack_size[PG_RGEN_INTERSECT_SHADOW].cssRG,
-                          std::max(stack_size[PG_RGEN_INTERSECT_SUBSURFACE].cssRG,
-                                   stack_size[PG_RGEN_INTERSECT_VOLUME_STACK].cssRG))) +
-        link_options.maxTraceDepth * trace_css;
+    unsigned int css_rg = std::max(stack_size[PG_RGEN_INTERSECT_CLOSEST].cssRG,
+                                   std::max(stack_size[PG_RGEN_INTERSECT_SHADOW].cssRG,
+                                            std::max(stack_size[PG_RGEN_INTERSECT_SUBSURFACE].cssRG,
+                                                     stack_size[PG_RGEN_INTERSECT_VOLUME_STACK].cssRG)));
+    for (int pg = PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL; pg <= PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE;
+         pg++)
+    {
+      css_rg = std::max(css_rg, stack_size[pg].cssRG);
+    }
+    const unsigned int css = css_rg + link_options.maxTraceDepth * trace_css;
 
     optix_assert(optixPipelineSetStackSize(
         pipelines[PIP_INTERSECT], 0, 0, css, pipeline_options.usesMotionBlur ? 3 : 2));
@@ -1429,6 +1462,12 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
 
     /* Build bottom level acceleration structures (BLAS). */
     Geometry *const geom = bvh->geometry[0];
+
+    /* cyclesphi rafi: the bottom level structure of a geometry is only built on the ranks that
+     * own one of its objects (rays that can hit the others are forwarded to their owners). */
+    if (info.rafi_size > 1 && !((geom->rafi_ranks >> info.rafi_rank) & 1)) {
+      return;
+    }
     if (geom->is_hair()) {
       /* Build BLAS for curve primitives. */
       Hair *const hair = static_cast<Hair *const>(geom);
@@ -1773,7 +1812,16 @@ void OptiXDevice::build_bvh(BVH *bvh, Progress &progress, bool refit)
         continue;
       }
 
+      /* cyclesphi rafi: only the objects this rank owns (and the replicated ones) are in the
+       * top level structure of a rank. */
+      if (info.rafi_size > 1 && ob->rafi_owner >= 0 && ob->rafi_owner != info.rafi_rank) {
+        continue;
+      }
+
       BVHOptiX *const blas = static_cast<BVHOptiX *>(ob->get_geometry()->bvh.get());
+      if (blas == nullptr) {
+        continue;
+      }
       OptixTraversableHandle handle = blas->traversable_handle;
       if (handle == 0) {
         continue;
@@ -1954,6 +2002,109 @@ void OptiXDevice::free_bvh_memory_delayed()
 {
   thread_scoped_lock lock(delayed_free_bvh_mutex);
   delayed_free_bvh_memory.free_memory();
+}
+
+/* cyclesphi rafi: trace the rays of another rank against the part of the scene on this device.
+ * The rays and results are in the memory of this device (rafi's queues, see rafi/rafi_mpi.cu);
+ * the launch runs on a stream of its own with a copy of the launch parameters of this device
+ * (scene data, acceleration structure, integrator state), so it does not disturb the
+ * integrator of this device that runs at the same time. */
+void OptiXDevice::rafi_set_proxy_states(const int base, const int capacity)
+{
+  rafi_proxy_base = base;
+  rafi_proxy_capacity = capacity;
+}
+
+bool OptiXDevice::rafi_trace(DeviceKernel remote_kernel,
+                             device_ptr rays,
+                             device_ptr results,
+                             const int num_rays)
+{
+  if (num_rays <= 0) {
+    return true;
+  }
+
+  int pg;
+  int chunk = num_rays;
+  size_t ray_size = sizeof(RafiRay), result_size;
+  if (remote_kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_REMOTE) {
+    pg = PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE;
+    result_size = sizeof(RafiClosestResult);
+  }
+  else if (remote_kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_REMOTE) {
+    pg = PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE;
+    result_size = sizeof(RafiShadowResult);
+    /* Incoming shadow rays need a proxy shadow state each. */
+    if (rafi_proxy_capacity <= 0) {
+      set_error("rafi: no proxy shadow states for incoming shadow rays");
+      return false;
+    }
+    chunk = min(num_rays, rafi_proxy_capacity);
+  }
+  else {
+    set_error("rafi: invalid remote kernel");
+    return false;
+  }
+
+  const thread_scoped_lock lock(rafi_mutex);
+  const CUDAContextScope scope(this);
+
+  if (rafi_stream == nullptr) {
+    cuda_assert(cuStreamCreate(&rafi_stream, CU_STREAM_NON_BLOCKING));
+    cuda_assert(cuMemAlloc(&rafi_launch_params, sizeof(KernelParamsOptiX)));
+  }
+
+  const device_ptr sbt_data_ptr = sbt_data.device_pointer;
+  OptixShaderBindingTable sbt_params = {};
+  sbt_params.raygenRecord = sbt_data_ptr + pg * sizeof(SbtRecord);
+  sbt_params.missRecordBase = sbt_data_ptr + MISS_PROGRAM_GROUP_OFFSET * sizeof(SbtRecord);
+  sbt_params.missRecordStrideInBytes = sizeof(SbtRecord);
+  sbt_params.missRecordCount = NUM_MISS_PROGRAM_GROUPS;
+  sbt_params.hitgroupRecordBase = sbt_data_ptr + HIT_PROGAM_GROUP_OFFSET * sizeof(SbtRecord);
+  sbt_params.hitgroupRecordStrideInBytes = sizeof(SbtRecord);
+  sbt_params.hitgroupRecordCount = NUM_HIT_PROGRAM_GROUPS;
+  sbt_params.callablesRecordBase = sbt_data_ptr + CALLABLE_PROGRAM_GROUPS_BASE * sizeof(SbtRecord);
+  sbt_params.callablesRecordCount = NUM_CALLABLE_PROGRAM_GROUPS;
+  sbt_params.callablesRecordStrideInBytes = sizeof(SbtRecord);
+
+  for (int offset = 0; offset < num_rays; offset += chunk) {
+    const int num = min(chunk, num_rays - offset);
+
+    cuda_assert(cuMemcpyDtoDAsync(rafi_launch_params,
+                                  launch_params.device_pointer,
+                                  sizeof(KernelParamsOptiX),
+                                  rafi_stream));
+    void *chunk_rays = (void *)(rays + ray_size * offset);
+    void *chunk_results = (void *)(results + result_size * offset);
+    cuda_assert(cuMemcpyHtoDAsync(rafi_launch_params + offsetof(KernelParamsOptiX, rafi_rays),
+                                  &chunk_rays,
+                                  sizeof(chunk_rays),
+                                  rafi_stream));
+    cuda_assert(cuMemcpyHtoDAsync(rafi_launch_params + offsetof(KernelParamsOptiX, rafi_results),
+                                  &chunk_results,
+                                  sizeof(chunk_results),
+                                  rafi_stream));
+    cuda_assert(
+        cuMemcpyHtoDAsync(rafi_launch_params + offsetof(KernelParamsOptiX, rafi_proxy_base),
+                          &rafi_proxy_base,
+                          sizeof(rafi_proxy_base),
+                          rafi_stream));
+    /* The host values above are on the stack: wait for the copies. */
+    cuda_assert(cuStreamSynchronize(rafi_stream));
+
+    optix_assert(optixLaunch(pipelines[PIP_INTERSECT],
+                             rafi_stream,
+                             rafi_launch_params,
+                             sizeof(KernelParamsOptiX),
+                             &sbt_params,
+                             num,
+                             1,
+                             1));
+    /* The next chunk reuses the launch parameters and the proxy states. */
+    cuda_assert(cuStreamSynchronize(rafi_stream));
+  }
+
+  return !have_error();
 }
 
 void OptiXDevice::const_copy_to(const char *name, void *host, const size_t size)

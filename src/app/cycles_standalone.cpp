@@ -5,6 +5,7 @@
 #include <cstdio>
 
 #include "device/device.h"
+#include "integrator/rafi_exchange.h"
 #include "scene/camera.h"
 #include "scene/integrator.h"
 #include "scene/scene.h"
@@ -17,8 +18,8 @@
 #include "util/progress.h"
 #include "util/string.h"
 #include "util/system.h"
+#include "util/time.h"
 #ifdef WITH_CYCLES_STANDALONE_GUI
-#  include "util/time.h"
 #  include "util/transform.h"
 #endif
 #include "util/unique_ptr.h"
@@ -31,12 +32,60 @@
 #include "app/cycles_xml_bin.h"
 #include "app/oiio_output_driver.h"
 
+#include "util/colorspace.h"
+#include "util/image.h"
+
 #ifdef WITH_CYCLES_STANDALONE_GUI
 #  include "opengl/display_driver.h"
 #  include "opengl/window.h"
 #endif
 
 CCL_NAMESPACE_BEGIN
+
+/* OIIOOutputDriver applies a display transform (AgX, or a 1/2.2 gamma when OCIO has no such
+ * view) to every file it writes. Scene linear formats (EXR, HDR) get the linear render instead,
+ * like Blender writes them, so they can be compared with renders of other applications and
+ * graded afterwards. Other formats keep the display transform. */
+class LinearOutputDriver : public OIIOOutputDriver {
+ public:
+  using OIIOOutputDriver::OIIOOutputDriver;
+
+  void write_render_tile(const Tile &tile) override
+  {
+    if (!(tile.size == tile.full_size)) {
+      return;
+    }
+    unique_ptr<ImageOutput> image_output(ImageOutput::create(filepath_));
+    if (image_output == nullptr ||
+        ColorSpaceManager::detect_known_colorspace(
+            u_colorspace_auto, "", image_output->format_name(), true) == u_colorspace_srgb)
+    {
+      OIIOOutputDriver::write_render_tile(tile);
+      return;
+    }
+
+    log_(string_printf("Writing image %s (scene linear)", filepath_.c_str()));
+    const int width = tile.size.x;
+    const int height = tile.size.y;
+    const ImageSpec spec(width, height, 4, TypeDesc::FLOAT);
+    if (!image_output->open(filepath_, spec)) {
+      log_("Failed to create image file");
+      return;
+    }
+    vector<float> pixels(size_t(width) * height * 4);
+    if (!tile.get_pass_pixels(pass_, 4, pixels.data())) {
+      log_("Failed to read render pass pixels");
+      return;
+    }
+    /* Bottom-up to top-down. */
+    image_output->write_image(TypeDesc::FLOAT,
+                              pixels.data() + size_t(height - 1) * width * 4,
+                              AutoStride,
+                              -int64_t(width) * 4 * int64_t(sizeof(float)),
+                              AutoStride);
+    image_output->close();
+  }
+};
 
 struct Options {
   unique_ptr<Session> session;
@@ -155,7 +204,7 @@ static void session_init()
 #endif
 
   if (!options.output_filepath.empty()) {
-    options.session->set_output_driver(make_unique<OIIOOutputDriver>(
+    options.session->set_output_driver(make_unique<LinearOutputDriver>(
         options.output_filepath, options.output_pass, session_print));
   }
 
@@ -169,7 +218,10 @@ static void session_init()
 #endif
 
   /* load scene */
+  const double time_load = time_dt();
   scene_init();
+  printf("TIME load %.3f s\n", time_dt() - time_load);
+  fflush(stdout);
 
   /* add pass for output. */
   Pass *pass = options.scene->create_node<Pass>();
@@ -409,6 +461,15 @@ static void options_parse(const int argc, const char **argv)
   string devicename = "CPU";
   int num_devices = 1;
   bool list = false;
+  /* cyclesphi rafi: data-parallel rendering with one MPI rank per GPU (mpirun -n N cycles
+   * --rafi ...), also enabled by CYCLES_RAFI=1 or CYCLES_ANARI_MULTI_GPU=rafi. */
+  bool use_rafi = false;
+  if (const char *env = getenv("CYCLES_RAFI")) {
+    use_rafi = atoi(env) != 0;
+  }
+  if (const char *env = getenv("CYCLES_ANARI_MULTI_GPU")) {
+    use_rafi = use_rafi || string(env) == "rafi";
+  }
 
   /* List devices for which support is compiled in. */
   const vector<DeviceType> types = Device::available_types();
@@ -465,6 +526,14 @@ static void options_parse(const int argc, const char **argv)
     parse_int(argv, &options.session_params.tile_size);
   });
   ap.arg("--list-devices", &list).help("List information about all available devices");
+  string bvh_type = getenv("CYCLES_ANARI_BVH_TYPE") ? getenv("CYCLES_ANARI_BVH_TYPE") : "";
+  ap.arg("--bvh-type %s:BVH_TYPE")
+      .help("BVH type: dynamic (default) or static (fast trace, compacted with OptiX); also "
+            "CYCLES_ANARI_BVH_TYPE")
+      .action([&](auto argv) { parse_string(argv, &bvh_type); });
+  ap.arg("--rafi", &use_rafi)
+      .help("Render data-parallel with one MPI rank per GPU (start with mpirun): every rank "
+            "keeps a part of the acceleration structures and rays are forwarded with rafi");
   ap.arg("--profile", &profile).help("Enable profile logging");
   ap.arg("--log-level %s:LEVEL")
       .help("Log verbosity: fatal, error, warning, info, stats, debug")
@@ -535,6 +604,38 @@ static void options_parse(const int argc, const char **argv)
     device_available = true;
   }
 
+  if (bvh_type == "static") {
+    options.scene_params.bvh_type = BVH_TYPE_STATIC;
+  }
+  else if (!bvh_type.empty() && bvh_type != "dynamic") {
+    fprintf(stderr, "Unknown BVH type: %s\n", bvh_type.c_str());
+    exit(EXIT_FAILURE);
+  }
+
+  if (use_rafi) {
+#ifdef WITH_CYCLES_RAFI
+    vector<DeviceInfo> gpus = Device::available_devices(DEVICE_MASK(device_type));
+    if (device_type != DEVICE_OPTIX || gpus.empty()) {
+      fprintf(stderr, "rafi: needs --device OPTIX\n");
+      exit(EXIT_FAILURE);
+    }
+    const RafiExchange *exchange = rafi_mpi_initialize();
+    if (exchange == nullptr) {
+      fprintf(stderr, "rafi: MPI could not be initialized\n");
+      exit(EXIT_FAILURE);
+    }
+    options.session_params.device = rafi_select_device(gpus);
+    /* Rank 0 gets the image of all ranks and writes it. */
+    if (exchange->rank() != 0) {
+      options.output_filepath.clear();
+      options.quiet = true;
+    }
+#else
+    fprintf(stderr, "rafi: built without WITH_CYCLES_RAFI\n");
+    exit(EXIT_FAILURE);
+#endif
+  }
+
   /* handle invalid configurations */
   if (options.session_params.device.type == DEVICE_NONE || !device_available) {
     fprintf(stderr, "Unknown device: %s\n", devicename.c_str());
@@ -576,8 +677,11 @@ int main(const int argc, const char **argv)
 #ifdef WITH_CYCLES_STANDALONE_GUI
   if (options.session_params.background) {
 #endif
+    const double time_start = time_dt();
     session_init();
     options.session->wait();
+    printf("TIME render %.3f s\n", time_dt() - time_start);
+    fflush(stdout);
 
 #if 0
     auto start = std::chrono::steady_clock::now();
@@ -590,6 +694,9 @@ int main(const int argc, const char **argv)
 #endif
 
     session_exit();
+#ifdef WITH_CYCLES_RAFI
+    rafi_mpi_finalize();
+#endif
 #ifdef WITH_CYCLES_STANDALONE_GUI
   }
   else {

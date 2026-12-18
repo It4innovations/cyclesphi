@@ -42,6 +42,18 @@ class Object : public Node {
   /* Use base API because we need custom setter for tfm. */
   NODE_SOCKET_API_BASE(Transform, tfm, "tfm")
   BoundBox bounds;
+
+  /* cyclesphi rafi: the MPI rank of data-parallel rendering whose top level acceleration
+   * structure holds this object (rays that can hit it are forwarded to that rank), -1 for all
+   * ranks (replicated geometry), -2 while not assigned yet
+   * (GeometryManager::rafi_assign_owners()). */
+  int rafi_owner = -2;
+  /* cyclesphi rafi: objects split across the ranks (ObjectManager::rafi_order_objects()): the
+   * KernelObject is on every rank, or the template object of its geometry, whose KernelObject
+   * with the transform and the other RafiObjectRecord members of this object replaced is this
+   * object's KernelObject. */
+  bool rafi_everywhere = true;
+  Object *rafi_template = nullptr;
   NODE_SOCKET_API(uint, random_id)
   NODE_SOCKET_API(int, pass_id)
   NODE_SOCKET_API(float3, color)
@@ -190,6 +202,22 @@ class ObjectManager {
 
   string get_cryptomatte_objects(Scene *scene);
   string get_cryptomatte_assets(Scene *scene);
+
+  /* cyclesphi rafi: the KernelObject array split across the ranks (data-parallel rendering,
+   * kernel/integrator/rafi.h). Called after GeometryManager::rafi_assign_owners() and before
+   * the object indices are assigned: orders the objects so that those resident on every rank
+   * come first and the objects of each rank follow in one block per rank, and picks a template
+   * object per geometry. */
+  void rafi_order_objects(Device *device, Scene *scene);
+  /* Proxy object slots after the objects (two per path), 0 when the objects are not split. */
+  int rafi_num_proxies = 0;
+
+ protected:
+  /* Resident objects of this rank, the sparse ranges of the object arrays and the rafi kernel
+   * arrays, after the KernelObjects are written. */
+  void rafi_update_split(Device *device, DeviceScene *dscene, Scene *scene);
+  bool rafi_split_objects_ = false;
+  int rafi_rank_ = 0;
 
  protected:
   void device_update_object_transform(UpdateObjectTransformState *state,

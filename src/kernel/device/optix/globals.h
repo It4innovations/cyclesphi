@@ -35,6 +35,12 @@ struct KernelParamsOptiX {
   int num_tiles;
   int max_tile_work_size;
 
+  /* cyclesphi rafi kernel arguments: the forwarded rays and their results, and the first
+   * shadow state that holds incoming shadow rays (integrator/rafi.h). */
+  void *rafi_rays;
+  void *rafi_results;
+  int rafi_proxy_base;
+
   /* Global scene data and textures */
   KernelData data;
 #define KERNEL_DATA_ARRAY(type, name) const type *name;

@@ -706,7 +706,7 @@ ccl_device_forceinline void integrate_surface_ao(KernelGlobals kg,
   ray.tmin = 0.0f;
   ray.tmax = kernel_data.integrator.ao_bounces_distance;
   ray.time = sd->time;
-  ray.self.object = (skip_self) ? sd->object : OBJECT_NONE;
+  ray.self.object = (skip_self) ? object_rafi_global(kg, sd->object) : OBJECT_NONE;
   ray.self.prim = (skip_self) ? sd->prim : PRIM_NONE;
   ray.self.light_object = OBJECT_NONE;
   ray.self.light_prim = PRIM_NONE;

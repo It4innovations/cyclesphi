@@ -6,7 +6,9 @@
 
 #include <algorithm>
 #include <iterator>
+#include <map>
 #include <regex>
+#include <set>
 #include <sstream>
 
 #include "graph/node_xml_bin.h"
@@ -97,6 +99,28 @@ CCL_NAMESPACE_BEGIN
 
 struct XMLReadState : public XMLReader {
   Scene *scene; /* Scene pointer. */
+  /* <object_prototype> elements by index, read into objects outside the scene (see
+   * scene_write_xml.cpp: compact objects), with the layout of their object attributes (the
+   * values are in the attribute blob of the object table). Shared by the copies of the
+   * state. */
+  struct ObjectAttributeLayout {
+    ustring name;
+    TypeDesc type;
+    int nvalues = 0;
+    ParamValue::Interp interp = ParamValue::INTERP_CONSTANT;
+    size_t size = 0;
+  };
+  struct ObjectPrototype {
+    unique_ptr<Object> object;
+    vector<ObjectAttributeLayout> attributes;
+    size_t attributes_size = 0;
+  };
+  std::shared_ptr<vector<ObjectPrototype>> object_prototypes =
+      std::make_shared<vector<ObjectPrototype>>();
+  /* The images read so far, by the offset of their pixels: the writer stores an image once for
+   * all nodes that use it. */
+  std::shared_ptr<std::map<string, vector<std::pair<ImageParams, ImageHandle>>>> images =
+      std::make_shared<std::map<string, vector<std::pair<ImageParams, ImageHandle>>>>();
 
   XMLReadState() : scene(nullptr) {}
 };
@@ -305,11 +329,36 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
   graph_reader.file = state.file;
   graph_reader.report = state.report;
 
+  /* The writer stores graphs after ShaderGraph::finalize(), which replaced the weights of the
+   * mix_closure nodes by mix_closure_weight nodes linked to the surface_mix_weight and
+   * volume_mix_weight inputs of the closures. finalize() builds them again from the mix_closure
+   * nodes (which are still in the file), so the stored ones are skipped: kept, they made every
+   * closure under a mix count with its full weight (Moana's background: both environment
+   * textures added). */
+  std::set<string> skipped_weight_nodes;
+  for (const xml_node node : graph_node.children("mix_closure_weight")) {
+    skipped_weight_nodes.insert(node.attribute("name").value());
+  }
   for (const xml_node node : graph_node.children()) {
     ustring node_name(node.name());
 
     if (node_name == "socket") {
       continue;  // skip
+    }
+
+    if (node_name == "mix_closure_weight") {
+      continue;
+    }
+
+    if (node_name == "connect") {
+      const char *to_socket_name = node.attribute("to_socket").value();
+      if (string_iequals(to_socket_name, "surface_mix_weight") ||
+          string_iequals(to_socket_name, "volume_mix_weight") ||
+          skipped_weight_nodes.count(node.attribute("from_node").value()) ||
+          skipped_weight_nodes.count(node.attribute("to_node").value()))
+      {
+        continue;
+      }
     }
 
     if (node_name == "connect") {
@@ -456,6 +505,18 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
         if (xml_is_digit(filename) && img->handle.empty() && is_file_open(state)) {
           ImageManager *image_manager = state.scene->image_manager.get();
 
+          const ImageParams cached_params = img->image_params();
+          ImageHandle *cached = nullptr;
+          for (auto &entry : (*state.images)[filename]) {
+            if (entry.first == cached_params) {
+              cached = &entry.second;
+            }
+          }
+          if (cached) {
+            img->handle = *cached;
+            continue;
+          }
+
           vector<char> image_buffer;
           read_vector_from_binary_file(state, image_buffer, filename.c_str());
 
@@ -488,7 +549,8 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
           attr.colorspace_file_hint = colorspace_file_hint;
           // const char* colorspace_file_format;
           READ_ATTR_STR(colorspace_file_format, string);
-          attr.colorspace_file_format = colorspace_file_format.c_str();
+          /* A const char *: interned, the string of the attribute is gone after this block. */
+          attr.colorspace_file_format = ustring(colorspace_file_format).c_str();
 
           ///* Optional transform for 3D images. */
           // bool use_transform_3d;
@@ -501,6 +563,7 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
               filename, image_buffer, attr);
           ImageParams params = img->image_params();
           img->handle = image_manager->add_image(std::move(loader), params, false);
+          (*state.images)[filename].emplace_back(params, img->handle);
         }
       }
       else if (node_name == "environment_texture") {
@@ -512,6 +575,18 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
 
         if (xml_is_digit(filename) && img->handle.empty() && is_file_open(state)) {
           ImageManager *image_manager = state.scene->image_manager.get();
+
+          const ImageParams cached_params = img->image_params();
+          ImageHandle *cached = nullptr;
+          for (auto &entry : (*state.images)[filename]) {
+            if (entry.first == cached_params) {
+              cached = &entry.second;
+            }
+          }
+          if (cached) {
+            img->handle = *cached;
+            continue;
+          }
 
           vector<char> image_buffer;
           read_vector_from_binary_file(state, image_buffer, filename.c_str());
@@ -542,7 +617,8 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
           attr.colorspace_file_hint = colorspace_file_hint;
           // const char* colorspace_file_format;
           READ_ATTR_STR(colorspace_file_format, string);
-          attr.colorspace_file_format = colorspace_file_format.c_str();
+          /* A const char *: interned, the string of the attribute is gone after this block. */
+          attr.colorspace_file_format = ustring(colorspace_file_format).c_str();
 
           ///* Optional transform for 3D images. */
           // bool use_transform_3d;
@@ -555,6 +631,7 @@ static unique_ptr<ShaderGraph> xml_read_shader_graph_nodes(XMLReadState &state,
               filename, image_buffer, attr);
           ImageParams params = img->image_params();
           img->handle = image_manager->add_image(std::move(loader), params, false);
+          (*state.images)[filename].emplace_back(params, img->handle);
         }
       }
 
@@ -590,7 +667,14 @@ static void xml_read_shader_graph(XMLReadState &state, Shader *shader, const xml
 static void xml_read_shader(XMLReadState &state, const xml_node node)
 {
   const xml_attribute name_attr = node.attribute("name");
-  if (name_attr && string_iequals(name_attr.value(), "default_background")) {
+  /* The ANARI device builds its background in scene->default_background and renames it
+   * (renderer/Renderer.cpp), so the writer stores it under its pointer name. */
+  const char *ui_name = node.attribute("ui_name").value();
+  const bool anari_background = string_iequals(ui_name, "anari_background_source") ||
+                                string_iequals(ui_name, "anari_default_background");
+  if (anari_background ||
+      (name_attr && string_iequals(name_attr.value(), "default_background")))
+  {
     Shader *shader = state.scene->default_background;
     xml_read_shader_graph(state, shader, node);
   }
@@ -1293,6 +1377,12 @@ static void xml_read_geom(XMLReadState &state, const xml_node xml_node_geom)
     geom->transform_negative_scaled =
         xml_node_geom.attribute("transform_negative_scaled").as_bool();
   }
+
+  /* Hair::curve_shape is no socket (the ANARI device uses thick linear curves). */
+  const xml_attribute attr_curve_shape = xml_node_geom.attribute("curve_shape");
+  if (attr_curve_shape && geom->is_hair()) {
+    static_cast<Hair *>(geom)->curve_shape = CurveShapeType(attr_curve_shape.as_int());
+  }
 }
 
 /* Light */
@@ -1380,6 +1470,151 @@ static void xml_read_object(XMLReadState &state, const xml_node xml_node_obj)
   // scene->objects.push_back(object);
 }
 
+/* Compact objects (scene_write_xml.cpp): prototypes and a table of per-object records. */
+
+struct XMLObjectRecord {
+  int32_t prototype;
+  uint32_t random_id;
+  int32_t pass_id;
+  float alpha;
+  float color[3];
+  float dupli_generated[3];
+  float dupli_uv[2];
+  float tfm[12];
+};
+static_assert(sizeof(XMLObjectRecord) == 96, "XMLObjectRecord layout");
+
+static void xml_read_object_prototype(XMLReadState &state, const xml_node node)
+{
+  const xml_attribute attr_index = node.attribute("index");
+  const int index = attr_index ? atoi(attr_index.value()) : -1;
+  if (index < 0) {
+    fprintf(stderr, "object_prototype without an index, skipped.\n");
+    return;
+  }
+  XMLReadState::ObjectPrototype proto;
+  proto.object = make_unique<Object>();
+  xml_read_node(state, proto.object.get(), node);
+  /* Not a scene node: nothing may refer to it by name. */
+  state.node_map.erase(proto.object->name);
+  proto.object->name = ustring();
+
+  for (const xml_node node_attribute : node.children("attribute")) {
+    XMLReadState::ObjectAttributeLayout layout;
+    layout.name = ustring(node_attribute.attribute("name").value());
+    READ_ATTR_TYPE_DESC(type, TypeDesc);
+    READ_ATTR_I(nvalues, int);
+    READ_ATTR_ENUM(interp, ParamValue::Interp);
+    READ_ATTR_ULL(size, size_t);
+    layout.type = type;
+    layout.nvalues = nvalues;
+    layout.interp = interp;
+    layout.size = size;
+    proto.attributes_size += size;
+    proto.attributes.push_back(layout);
+  }
+
+  auto &protos = *state.object_prototypes;
+  if (protos.size() <= size_t(index)) {
+    protos.resize(index + 1);
+  }
+  protos[index] = std::move(proto);
+}
+
+static void xml_read_object_table(XMLReadState &state, const xml_node node)
+{
+  const size_t count = size_t(atoll(node.attribute("count").value()));
+  const size_t record_size = size_t(atoll(node.attribute("record_size").value()));
+  if (record_size != sizeof(XMLObjectRecord)) {
+    fprintf(stderr, "object_table: record size %zu, expected %zu, skipped.\n", record_size,
+            sizeof(XMLObjectRecord));
+    return;
+  }
+  vector<char> data;
+  read_vector_from_binary_file(state, data, node.attribute("data").value());
+  if (data.size() != count * sizeof(XMLObjectRecord)) {
+    fprintf(stderr, "object_table: %zu bytes for %zu objects, skipped.\n", data.size(), count);
+    return;
+  }
+  vector<char> attr_data;
+  if (node.attribute("attr_data")) {
+    read_vector_from_binary_file(state, attr_data, node.attribute("attr_data").value());
+  }
+  size_t attr_offset = 0;
+
+  const auto &protos = *state.object_prototypes;
+  /* The sockets each prototype sets, so every object copies only those. */
+  vector<vector<const SocketType *>> proto_sockets(protos.size());
+  for (size_t i = 0; i < protos.size(); i++) {
+    if (!protos[i].object) {
+      continue;
+    }
+    for (const SocketType &socket : protos[i].object->type->inputs) {
+      if (socket.type == SocketType::CLOSURE || socket.type == SocketType::UNDEFINED ||
+          (socket.flags & SocketType::INTERNAL))
+      {
+        continue;
+      }
+      if (socket.default_value && protos[i].object->has_default_value(socket)) {
+        continue;
+      }
+      proto_sockets[i].push_back(&socket);
+    }
+  }
+
+  const XMLObjectRecord *records = reinterpret_cast<const XMLObjectRecord *>(data.data());
+  size_t skipped = 0;
+  for (size_t n = 0; n < count; n++) {
+    const XMLObjectRecord &r = records[n];
+    if (r.prototype < 0 || size_t(r.prototype) >= protos.size() || !protos[r.prototype].object) {
+      fprintf(stderr, "object_table: object %zu has no prototype, stopped.\n", n);
+      skipped += count - n;
+      break;
+    }
+    const XMLReadState::ObjectPrototype &p = protos[r.prototype];
+    const size_t attr_begin = attr_offset;
+    attr_offset += p.attributes_size;
+    if (attr_offset > attr_data.size()) {
+      fprintf(stderr, "object_table: attribute data too short at object %zu, stopped.\n", n);
+      skipped += count - n;
+      break;
+    }
+    if (p.object->get_geometry() == nullptr) {
+      skipped++;
+      continue;
+    }
+    const Object &proto = *p.object;
+    Object *object = state.scene->create_node<Object>();
+    for (const SocketType *socket : proto_sockets[r.prototype]) {
+      object->set_value(*socket, proto, *socket);
+    }
+    size_t a = attr_begin;
+    for (const XMLReadState::ObjectAttributeLayout &layout : p.attributes) {
+      object->attributes.push_back(ParamValue(
+          layout.name, layout.type, layout.nvalues, layout.interp, attr_data.data() + a));
+      a += layout.size;
+    }
+    Transform tfm;
+    for (int i = 0; i < 3; i++) {
+      tfm[i] = make_float4(r.tfm[i * 4 + 0], r.tfm[i * 4 + 1], r.tfm[i * 4 + 2], r.tfm[i * 4 + 3]);
+    }
+    object->set_tfm(tfm);
+    object->set_random_id(r.random_id);
+    object->set_pass_id(r.pass_id);
+    object->set_alpha(r.alpha);
+    object->set_color(make_float3(r.color[0], r.color[1], r.color[2]));
+    object->set_dupli_generated(
+        make_float3(r.dupli_generated[0], r.dupli_generated[1], r.dupli_generated[2]));
+    object->set_dupli_uv(make_float2(r.dupli_uv[0], r.dupli_uv[1]));
+  }
+  fprintf(stderr, "Read %zu objects from the object table (%zu prototypes)", count - skipped,
+          protos.size());
+  if (skipped) {
+    fprintf(stderr, ", %zu skipped (missing prototype or geometry)", skipped);
+  }
+  fprintf(stderr, ".\n");
+}
+
 /* Scene */
 
 static void xml_read_include(XMLReadState &state, const string &src);
@@ -1394,7 +1629,15 @@ static void xml_read_scene(XMLReadState &state, const xml_node scene_node)
       xml_read_node(state, state.scene->integrator, node);
     }
     else if (string_iequals(node.name(), "camera")) {
-      xml_read_camera(state, node, state.scene->camera);
+      /* The writer stores both cameras as <camera> elements, the dicing camera with the name
+       * "dicing_camera": read into the render camera, its viewplane replaced the one of the
+       * render camera (a horizontally stretched image). */
+      if (string_iequals(node.attribute("name").value(), "dicing_camera")) {
+        xml_read_camera(state, node, state.scene->dicing_camera);
+      }
+      else {
+        xml_read_camera(state, node, state.scene->camera);
+      }
     }
     else if (string_iequals(node.name(), "dicing_camera")) {
       xml_read_camera(state, node, state.scene->dicing_camera);
@@ -1437,6 +1680,12 @@ static void xml_read_scene(XMLReadState &state, const xml_node scene_node)
     }
     else if (string_iequals(node.name(), "object")) {
       xml_read_object(state, node);
+    }
+    else if (string_iequals(node.name(), "object_prototype")) {
+      xml_read_object_prototype(state, node);
+    }
+    else if (string_iequals(node.name(), "object_table")) {
+      xml_read_object_table(state, node);
     }
     // #else
     //     else if (string_iequals(node.name(), "transform")) {

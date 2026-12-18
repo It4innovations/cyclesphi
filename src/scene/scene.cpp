@@ -184,6 +184,9 @@ void Scene::device_update(Device *device_, Progress &progress)
   const bool print_stats = need_data_update();
   bool kernels_reloaded = false;
 
+  /* EXPORT XML: the shader graphs before they are compiled (scene_write_xml.cpp). */
+  scene_write_xml_begin(this, getenv("CYCLES_XML_PATH"));
+
   while (true) {
     if (update_stats) {
       update_stats->clear();
@@ -293,6 +296,13 @@ void Scene::device_update(Device *device_, Progress &progress)
   geometry_manager->device_update_preprocess(device, this, progress);
   if (progress.get_cancel() || device->have_error()) {
     return;
+  }
+
+  /* cyclesphi rafi: split the scene across the ranks, and order the objects for the split of
+   * the KernelObject array, before the object indices are assigned. */
+  if (device->info.use_rafi && device->info.rafi_size > 1) {
+    geometry_manager->rafi_assign_owners(device, this);
+    object_manager->rafi_order_objects(device, this);
   }
 
   /* Update objects after geometry preprocessing. */
@@ -436,8 +446,11 @@ void Scene::device_update(Device *device_, Progress &progress)
 
   const char* filepath_xml_exit = getenv("CYCLES_XML_EXIT");
   if (filepath_xml_exit) {
-      //TODO: MJ
-      exit(0);
+      /* The files are closed. std::_Exit(): exit() can hang in the destructors of a running session
+       * (standalone app). */
+      fflush(stdout);
+      fflush(stderr);
+      std::_Exit(0);
   }
   /////////////////////////////////////////////////////////////////////////
 }

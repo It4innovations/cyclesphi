@@ -14,6 +14,7 @@
 #include "scene/geometry.h"
 
 #include "util/list.h"
+#include "util/log.h"
 #include "util/map.h"
 #include "util/types_image.h"
 
@@ -64,7 +65,9 @@ class MultiDevice : public Device {
         peer_islands[sub.peer_island_index].push_back(&sub);
       }
 
-      if (!info.has_peer_memory) {
+      /* cyclesphi: unified memory needs the GPUs of an island to reach each other's memory
+       * too, so it forms the islands the same way as peer memory does. */
+      if (!info.has_peer_memory && !info.use_unified_memory) {
         continue;
       }
 
@@ -79,6 +82,40 @@ class MultiDevice : public Device {
         }
       }
     }
+
+    /* cyclesphi: in unified memory mode, the scene memory of an island of several GPUs is
+     * allocated once as managed memory distributed across the island's GPUs. */
+    island_unified_memory.assign(peer_islands.size(), false);
+    if (info.use_unified_memory) {
+      for (size_t i = 0; i < peer_islands.size(); i++) {
+        const vector<SubDevice *> &island = peer_islands[i];
+        if (island.size() < 2) {
+          continue;
+        }
+        vector<Device *> island_devices;
+        for (SubDevice *island_sub : island) {
+          island_devices.push_back(island_sub->device.get());
+        }
+        bool supported = true;
+        for (SubDevice *island_sub : island) {
+          supported &= island_sub->device->set_unified_memory_island(island_devices);
+        }
+        island_unified_memory[i] = supported;
+        LOG_INFO << "Unified memory island " << i << ": " << island.size() << " devices, "
+                 << (supported ? "scene memory distributed with managed memory" :
+                                 "managed memory not supported, using peer memory");
+      }
+    }
+  }
+
+  /* cyclesphi: island index -> its scene memory is managed memory spread over its GPUs. */
+  vector<bool> island_unified_memory;
+
+  /* Mark mem for a unified memory allocation by the owner device of the island. */
+  void set_island_unified_memory(device_memory &mem, const vector<SubDevice *> &island)
+  {
+    mem.use_unified_memory = !island.empty() &&
+                             island_unified_memory[island.front()->peer_island_index];
   }
 
   void verify_hardware_raytracing()
@@ -404,7 +441,9 @@ class MultiDevice : public Device {
       mem.device_pointer = 0;
       mem.device_size = 0;
 
+      set_island_unified_memory(mem, island);
       owner_sub->device->mem_alloc(mem);
+      mem.use_unified_memory = false;
       owner_sub->ptr_map[key] = mem.device_pointer;
     }
 
@@ -425,7 +464,9 @@ class MultiDevice : public Device {
       mem.device_pointer = (existing_key) ? owner_sub->ptr_map[existing_key] : 0;
       mem.device_size = existing_size;
 
+      set_island_unified_memory(mem, island);
       owner_sub->device->mem_copy_to(mem);
+      mem.use_unified_memory = false;
       owner_sub->ptr_map[key] = mem.device_pointer;
 
       if (mem.type == MEM_GLOBAL || mem.type == MEM_IMAGE_TEXTURE) {
@@ -543,7 +584,9 @@ class MultiDevice : public Device {
       mem.device_pointer = (existing_key) ? owner_sub->ptr_map[existing_key] : 0;
       mem.device_size = existing_size;
 
+      set_island_unified_memory(mem, island);
       owner_sub->device->mem_zero(mem);
+      mem.use_unified_memory = false;
       owner_sub->ptr_map[key] = mem.device_pointer;
     }
 

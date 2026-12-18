@@ -236,6 +236,14 @@ KERNEL_STRUCT_MEMBER(integrator, int, use_volume_guiding)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_direct_light)
 KERNEL_STRUCT_MEMBER(integrator, int, use_guiding_mis_weights)
 
+/* cyclesphi rafi: data-parallel rendering with one MPI rank per GPU, every rank renders the
+ * image rows y % rafi_size == rafi_rank (integrator/rafi_exchange.h). */
+KERNEL_STRUCT_MEMBER(integrator, int, rafi_rank)
+KERNEL_STRUCT_MEMBER(integrator, int, rafi_size)
+/* First proxy object slot when the objects are split across the ranks, 0 otherwise. */
+KERNEL_STRUCT_MEMBER(integrator, int, rafi_proxy_base)
+KERNEL_STRUCT_MEMBER(integrator, int, rafi_pad2)
+
 KERNEL_STRUCT_MEMBER(integrator, float2, pixel_jitter)
 KERNEL_STRUCT_END(KernelIntegrator)
 

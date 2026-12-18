@@ -624,6 +624,71 @@ struct Intersection {
   int type;
 };
 
+/* cyclesphi rafi: items forwarded between the GPUs of a data-parallel multi device.
+ *
+ * A RafiRay is the ray of one path (or shadow path) sent from the GPU that owns the path to
+ * another GPU that holds a different part of the scene. Object and primitive indices are
+ * global: every GPU has the same object, shader and geometry arrays, only the acceleration
+ * structures are split. */
+
+#define RAFI_RAY_BLOCKED 1 /* Shadow ray already blocked by an opaque surface. */
+
+struct RafiRay {
+  packed_float3 P;
+  float tmin;
+  packed_float3 D;
+  float tmax; /* Closest hit found so far for closest rays. */
+  float time;
+  uint visibility;
+  int self_prim;
+  int self_object;
+  int self_light_prim;
+  int self_light_object;
+  int state;    /* Path (or shadow path) state index on the GPU that owns the path. */
+  int max_hits; /* Shadow rays: transparent hit budget. */
+  int flags;
+  int pad[3];
+};
+
+/* Closest hit found on another GPU (prim == PRIM_NONE for no hit). */
+struct RafiHit {
+  float t, u, v;
+  int prim;
+  int object;
+  int type;
+};
+
+/* The data of the hit object that differs from the template object of its geometry, sent with
+ * a closest hit when the objects are split across the ranks (KernelIntegrator::rafi_proxy_base):
+ * the rank of the path rebuilds the KernelObject in a proxy slot from it (MERGE). Every object
+ * whose other KernelObject members differ from its template is resident on every rank. */
+struct RafiObjectRecord {
+  float tfm[12]; /* Transform, the inverse is computed again on the receiving rank. */
+  float random_number;
+  float cryptomatte_object;
+  float pass_id;
+  float alpha;
+  float color[3];
+  int particle_index;
+  uint attribute_map_offset; /* Objects with attributes of their own have a map each. */
+  int template_object;
+};
+
+/* Closest hit with the record of its object. */
+struct RafiClosestResult {
+  RafiHit hit;
+  RafiObjectRecord record;
+};
+
+/* Shadow ray result from another GPU: num_hits < 0 when an opaque surface was hit,
+ * otherwise the number of transparent hits, the closest INTEGRATOR_SHADOW_ISECT_SIZE_GPU of
+ * them recorded in hits[], and the baked transparency of the curves that were hit. */
+struct RafiShadowResult {
+  float throughput[3];
+  int num_hits;
+  RafiHit hits[INTEGRATOR_SHADOW_ISECT_SIZE_GPU];
+};
+
 /* On certain GPUs (Apple Silicon), splitting every integrator state field into its own separate
  * array can be detrimental for cache utilization. By enabling __INTEGRATOR_GPU_PACKED_STATE__, we
  * specify that certain fields should be packed together. This improves cache hit ratios in cases
@@ -1758,6 +1823,10 @@ enum DeviceKernel : int {
   DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW,
   DEVICE_KERNEL_INTEGRATOR_SHADE_DEDICATED_LIGHT,
   DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING,
+  /* cyclesphi rafi: sentinel states (no kernel) of paths and shadow paths whose rays are in the
+   * exchange between the ranks, between the LOCAL and MERGE steps (kernel/integrator/rafi.h). */
+  DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW,
   DEVICE_KERNEL_INTEGRATOR_MEGAKERNEL,
 
   DEVICE_KERNEL_INTEGRATOR_QUEUED_PATHS_ARRAY,
@@ -1774,6 +1843,18 @@ enum DeviceKernel : int {
   DEVICE_KERNEL_INTEGRATOR_COMPACT_SHADOW_STATES,
   DEVICE_KERNEL_INTEGRATOR_RESET,
   DEVICE_KERNEL_INTEGRATOR_SHADOW_CATCHER_COUNT_POSSIBLE_SPLITS,
+
+  /* cyclesphi rafi: data-parallel multi-GPU ray forwarding (see integrator/rafi.h).
+   * The LOCAL and REMOTE kernels are OptiX ray generation programs, the MERGE and FINISH
+   * kernels are regular GPU kernels. */
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_REMOTE,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_MERGE,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_FINISH,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_REMOTE,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_MERGE,
+  DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_FINISH,
 
   DEVICE_KERNEL_SHADER_EVAL_DISPLACE,
   DEVICE_KERNEL_SHADER_EVAL_BACKGROUND,

@@ -20,6 +20,7 @@
 #include "kernel/integrator/intersect_subsurface.h"
 #include "kernel/integrator/intersect_volume_stack.h"
 #include "kernel/integrator/intersect_dedicated_light.h"
+#include "kernel/integrator/rafi.h"
 // clang-format on
 
 extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_closest()
@@ -65,4 +66,48 @@ extern "C" __global__ void __raygen__kernel_optix_integrator_intersect_dedicated
                              kernel_params.path_index_array[global_index] :
                              global_index;
   integrator_intersect_dedicated_light(nullptr, path_index);
+}
+
+/* cyclesphi rafi: data-parallel ray forwarding, see kernel/integrator/rafi.h. */
+
+extern "C" __global__ void __raygen__kernel_optix_integrator_rafi_intersect_closest_local()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  const int path_index = (kernel_params.path_index_array) ?
+                             kernel_params.path_index_array[global_index] :
+                             global_index;
+  integrator_rafi_intersect_closest_local(
+      nullptr,
+      path_index,
+      static_cast<ccl_global RafiRay *>(kernel_params.rafi_rays) + global_index,
+      static_cast<ccl_global RafiHit *>(kernel_params.rafi_results) + global_index);
+}
+
+extern "C" __global__ void __raygen__kernel_optix_integrator_rafi_intersect_closest_remote()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  integrator_rafi_intersect_closest_remote(
+      nullptr,
+      static_cast<const ccl_global RafiRay *>(kernel_params.rafi_rays) + global_index,
+      static_cast<ccl_global RafiClosestResult *>(kernel_params.rafi_results) + global_index);
+}
+
+extern "C" __global__ void __raygen__kernel_optix_integrator_rafi_intersect_shadow_local()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  const int path_index = (kernel_params.path_index_array) ?
+                             kernel_params.path_index_array[global_index] :
+                             global_index;
+  integrator_rafi_intersect_shadow_local(
+      nullptr, path_index, static_cast<ccl_global RafiRay *>(kernel_params.rafi_rays) + global_index);
+}
+
+extern "C" __global__ void __raygen__kernel_optix_integrator_rafi_intersect_shadow_remote()
+{
+  const int global_index = optixGetLaunchIndex().x;
+  integrator_rafi_intersect_shadow_remote(
+      nullptr,
+      kernel_params.rafi_proxy_base + global_index,
+      static_cast<const ccl_global RafiRay *>(kernel_params.rafi_rays) + global_index,
+      static_cast<ccl_global RafiShadowResult *>(kernel_params.rafi_results) + global_index);
 }

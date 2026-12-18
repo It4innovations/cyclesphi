@@ -10,6 +10,7 @@
 #include "bvh/params.h"
 
 #include "device/denoise.h"
+#include "device/kernel.h"
 #include "device/memory.h"
 
 #include "util/profiling.h"
@@ -90,6 +91,15 @@ class DeviceInfo {
   bool has_guiding = false;             /* Support path guiding. */
   bool has_profiling = false;           /* Supports runtime collection of profiling info. */
   bool has_peer_memory = false;         /* GPU has P2P access to memory of another GPU. */
+  /* cyclesphi: distribute the scene memory of a multi device across its GPUs with CUDA
+   * unified (managed) memory instead of replicating it on every GPU. */
+  bool use_unified_memory = false;
+  /* cyclesphi rafi: render data-parallel with one MPI rank per GPU. Each rank builds the
+   * acceleration structure of only a part of the scene and rays are forwarded between the
+   * ranks (see integrator/rafi_exchange.h and kernel/integrator/rafi.h). */
+  bool use_rafi = false;
+  int rafi_rank = 0;
+  int rafi_size = 1;
   bool has_gpu_queue = false;           /* Device supports GPU queue. */
   bool use_hardware_raytracing = false; /* Use hardware instructions to accelerate ray tracing. */
   bool use_metalrt_by_default = false;  /* Use MetalRT by default. */
@@ -138,6 +148,17 @@ class DeviceInfo {
 };
 
 /* Device */
+
+/* cyclesphi rafi: sparse device memory (CUDA virtual memory management), set by the rafi
+ * exchange (integrator/rafi_exchange_mpi.cpp), which has the CUDA driver API. See
+ * device_memory::sparse_ranges. */
+struct DeviceSparseMemory {
+  bool (*reserve)(int cuda_ordinal, size_t size, void **ptr) = nullptr;
+  bool (*map)(void *ptr, size_t offset, size_t size) = nullptr;
+  size_t (*mapped_size)(const void *ptr) = nullptr;
+  void (*free)(void *ptr) = nullptr;
+};
+extern DeviceSparseMemory device_sparse_memory;
 
 class Device {
   friend class device_sub_ptr;
@@ -238,6 +259,21 @@ class Device {
 
   /* Acceleration structure building. */
   virtual void build_bvh(BVH *bvh, Progress &progress, bool refit);
+
+  /* cyclesphi rafi: trace `num_rays` rays of another rank (RafiRay items at `rays`, memory of
+   * this device) against the part of the scene of this rank with the REMOTE kernel, and write
+   * the results (RafiHit or RafiShadowResult) to `results`. Blocks until done. Called from the
+   * exchange thread, concurrently with the integrator of this device. */
+  virtual bool rafi_trace(DeviceKernel /*remote_kernel*/,
+                          device_ptr /*rays*/,
+                          device_ptr /*results*/,
+                          const int /*num_rays*/)
+  {
+    return false;
+  }
+  /* cyclesphi rafi: shadow states [base, base + capacity) of this GPU's integrator state are
+   * not used by its paths and hold incoming shadow rays. */
+  virtual void rafi_set_proxy_states(const int /*base*/, const int /*capacity*/) {}
   /* Used by Metal and OptiX. */
   virtual void release_bvh(BVH * /*bvh*/) {}
 
@@ -267,6 +303,15 @@ class Device {
   virtual device_ptr mem_device_ptr(const device_memory &mem, Device *sub_device);
 
   virtual bool check_peer_access(Device * /*peer_device*/)
+  {
+    return false;
+  }
+
+  /* cyclesphi: CUDA unified (managed) memory across GPUs. The multi device hands every GPU
+   * the devices of its peer island; the scene memory that GPU allocates for the island is then
+   * one managed allocation, split into chunks placed round-robin on the island's GPUs. Returns
+   * false if the device cannot do that (the island then keeps Cycles' peer memory behavior). */
+  virtual bool set_unified_memory_island(const vector<Device *> & /*island*/)
   {
     return false;
   }
@@ -418,6 +463,13 @@ class GPUDevice : public Device {
 
     texMemObject texobject = 0;
     arrayMemObject array = 0;
+    /* cyclesphi: managed allocation distributed across the GPUs of a unified memory island;
+     * never moved to host memory and not counted in device_mem_in_use. */
+    bool managed = false;
+    /* cyclesphi rafi: sparse allocation (device_memory::sparse_ranges); never moved to host
+     * memory, device_mem_in_use counts the mapped part. */
+    bool sparse = false;
+    size_t sparse_mapped = 0;
   };
   using MemMap = map<device_memory *, Mem>;
   MemMap device_mem_map;
@@ -443,8 +495,19 @@ class GPUDevice : public Device {
   /* Device side memory. */
   virtual bool alloc_device(void *&device_pointer, const size_t size) = 0;
   virtual void free_device(void *device_pointer) = 0;
-  virtual bool alloc_device_managed_memory(void *& /*device_pointer*/, const size_t /*size*/, device_memory& /*mem*/) { return false; };
-  virtual bool check_managed_memory(const char * /*name*/) { return false; };
+  /* cyclesphi: managed memory distributed across the GPUs of the unified memory island, see
+   * Device::set_unified_memory_island(). */
+  virtual bool alloc_device_managed_memory(void *& /*device_pointer*/, const size_t /*size*/)
+  {
+    return false;
+  }
+
+  /* cyclesphi rafi: CUDA ordinal of the device for Device::sparse_memory, -1 when it has none. */
+  virtual int sparse_device_ordinal() const
+  {
+    return -1;
+  }
+  bool sparse_map_and_copy(device_memory &mem, Mem &cmem);
 
   /* Shared memory. */
   virtual bool shared_alloc(void *&shared_pointer, const size_t size) = 0;

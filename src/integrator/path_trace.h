@@ -191,6 +191,8 @@ class PathTrace {
    * Is separate from `render()` to simplify dealing with the early outputs and keeping
    * `render_cancel_` in the consistent state. */
   void render_pipeline(RenderWork render_work);
+  /* cyclesphi rafi: sum the render buffers of all ranks (integrator/rafi_exchange.h). */
+  void rafi_reduce_render_buffers();
 
   /* Initialize kernel execution on all integrator queues. */
   void render_init_kernel_execution();

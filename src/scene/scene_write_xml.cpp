@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <iterator>
 #include <sstream>
+#include <unordered_map>
 
 #include "scene/node_write_xml.h"
 
@@ -17,6 +18,7 @@
 #include "scene/camera.h"
 #include "scene/film.h"
 #include "scene/image.h"
+#include "scene/hair.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
 #include "scene/mesh.h"
@@ -79,13 +81,41 @@ CCL_NAMESPACE_BEGIN
 /* XML writing state */
 
 struct XMLWriteState : public XMLWriter {
-	Scene* scene;      /* Scene pointer. */	
+	Scene* scene;      /* Scene pointer. */
+	/* The XML text is streamed: the children of <cycles> are printed to this file and removed
+	 * from the document every XML_FLUSH_NODES nodes, so the whole document (tens of millions of
+	 * objects for Moana) is never held in memory. */
+	std::ofstream* xml = nullptr;
+	size_t pending = 0;
+	/* Offsets of the image pixels in the binary file, by device image. */
+	std::unordered_map<const void*, string> image_offsets;
 
 	XMLWriteState() :
 		scene(NULL)
 	{
 	}
 };
+
+static const size_t XML_FLUSH_NODES = 4096;
+
+static void xml_write_full_precision_transform(xml_node xnode, const char* socket_name,
+                                               const Transform& tfm);
+
+/* Prints the children of the root node (<cycles>) to the XML file and removes them. */
+static void xml_flush(XMLWriteState& state, xml_node root, bool force = false)
+{
+	if (!force && ++state.pending < XML_FLUSH_NODES) {
+		return;
+	}
+	state.pending = 0;
+	for (xml_node child = root.first_child(); child;) {
+		xml_node next = child.next_sibling();
+		child.print(*state.xml, "\t", PUGIXML_NAMESPACE::format_default,
+		            PUGIXML_NAMESPACE::encoding_auto, 1);
+		root.remove_child(child);
+		child = next;
+	}
+}
 
 template<typename T>
 string write_vector_to_binary_file(XMLWriter& writer, const vector<T>& data)
@@ -336,6 +366,21 @@ void scene_write_xml_string(string str, xml_node node, const char* name)
 
 /* Shader */
 
+/* The pixels of the image of an image or environment texture node, in the device layout
+ * (ImageCache::load_image_full), to the binary file; the "filename" socket of the node gets
+ * their offset and the node the metadata the reader needs to load them. Only possible after
+ * the images were loaded (end of Scene::device_update). */
+static void xml_write_image_node(XMLWriteState& state, xml_node xnode, ImageHandle& handle);
+static void xml_write_shader_graph_links(Shader* shader, xml_node xml_root);
+
+/* Set by scene_write_xml_begin(): the image nodes of the shader graphs, written before the
+ * images were loaded, whose pixels are added by scene_write_xml_file(). */
+struct XMLPendingImage {
+	xml_node xnode;
+	ImageHandle handle;
+};
+static vector<XMLPendingImage>* xml_pending_images = nullptr;
+
 void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node xml_root)
 {
 	//xml_node graph_node = xml_root;// .append_child(shader->type->name.c_str());
@@ -348,6 +393,23 @@ void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node
 		//xml_node xml_node = xml_root.append_child(node->type->name.c_str());
 		xml_node xnode = xml_write_node(state, node, xml_root);
 		if (node->type->name == "image_texture" || node->type->name == "environment_texture") {
+			ImageSlotTextureNode* img = (ImageSlotTextureNode*)node;
+			if (xml_pending_images) {
+				xml_pending_images->push_back({xnode, img->handle});
+			}
+			else {
+				xml_write_image_node(state, xnode, img->handle);
+			}
+		}
+	}
+
+	xml_write_shader_graph_links(shader, xml_root);
+}
+
+static void xml_write_image_node(XMLWriteState& state, xml_node xnode, ImageHandle& handle)
+{
+	{
+		{
 
 			bool socket_found = false;
 
@@ -407,10 +469,9 @@ void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node
 				attr_value_found = xml_node_socket_found.append_attribute("value");
 			}
 
-			ImageSlotTextureNode* img = (ImageSlotTextureNode*)node;
 			//ImageMetaData metadata = img->handle.metadata();
 
-			device_image* dt = img->handle.vdb_image_memory();
+			device_image* dt = handle.vdb_image_memory();
 			if (dt && dt->host_pointer) {
 #if 0
 				std::stringstream ss;
@@ -480,15 +541,24 @@ void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node
 				}
 				attr_filename = filename.c_str();
 #endif
-				vector<char> output_buffer;
-				save_image_to_memory(dt, output_buffer);
-				std::string soffset = write_vector_to_binary_file(state, output_buffer);
+				/* Every image once: the nodes that share it (Moana: many) get the same offset. */
+				std::string soffset;
+				auto written = state.image_offsets.find(dt);
+				if (written != state.image_offsets.end()) {
+					soffset = written->second;
+				}
+				else {
+					vector<char> output_buffer;
+					save_image_to_memory(dt, output_buffer);
+					soffset = write_vector_to_binary_file(state, output_buffer);
+					state.image_offsets[dt] = soffset;
+				}
 				attr_value_found = soffset.c_str();
 
 				// MetaData
 				xml_node node_attribute = xnode;
 				Progress progress;
-				ImageMetaData attr = img->handle.metadata(progress);
+				ImageMetaData attr = handle.metadata(progress);
 
 				bool is_rgba = (attr.type == IMAGE_DATA_TYPE_FLOAT4 ||
 					attr.type == IMAGE_DATA_TYPE_HALF4 ||
@@ -497,6 +567,11 @@ void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node
 
 				if (is_rgba)
 					attr.channels = 4; //ImageManager::file_load_image
+
+				/* The size of the pixels as stored, which a texture size limit may have scaled
+				 * down from the size of the image. */
+				attr.width = dt->data_width;
+				attr.height = std::max<size_t>(dt->data_height, 1);
 
 				//int channels;			
 				ADD_ATTR(channels);
@@ -524,7 +599,10 @@ void scene_write_xml_shader_graph(XMLWriteState& state, Shader* shader, xml_node
 			}
 		}
 	}
+}
 
+static void xml_write_shader_graph_links(Shader* shader, xml_node xml_root)
+{
 	for(ShaderNode * node: shader->graph->nodes) {
 		for(ShaderOutput * output: node->outputs) {
 			for(ShaderInput * input: output->links) {
@@ -795,6 +873,20 @@ void scene_write_xml_geom(XMLWriteState& state, xml_node node)
 		xml_attribute attr_gt = xml_node_geom.append_attribute("geometry_type");
 		attr_gt = geom->geometry_type;
 
+		/* No socket: ribbons by default, the ANARI device uses thick linear curves. */
+		if (geom->is_hair()) {
+			xml_node_geom.append_attribute("curve_shape") = int(static_cast<Hair*>(geom)->curve_shape);
+		}
+
+		/* The object transform was applied to the vertices (ObjectManager::apply_static_transforms):
+		 * the objects are written with an identity transform, and a negative scale has to be
+		 * known to flip the normals of the mirrored geometry (black surfaces without it). */
+		if (geom->transform_applied) {
+			xml_node_geom.append_attribute("transform_applied") = true;
+			xml_node_geom.append_attribute("transform_negative_scaled") =
+			    geom->transform_negative_scaled;
+		}
+
 		if (geom->attributes.attributes.size() > 0) {
 			//AttributeSet attributes;
 			//xml_node node_attributes = xml_node_geom.append_child("attributes");
@@ -887,6 +979,7 @@ void scene_write_xml_geom(XMLWriteState& state, xml_node node)
 
 		//BoundBox bounds;
 		//Transform transform_normal;
+		xml_flush(state, node);
 	}
 
 //    /* add mesh */
@@ -1226,25 +1319,188 @@ void scene_write_xml_geom(XMLWriteState& state, xml_node node)
 
 /* Object */
 
+/* Compact objects. Most objects of a large scene are instances that differ from each other
+ * only in their transform and a few per-instance values. Such objects are written as
+ *   <object_prototype index="k" ...sockets.../>   once per distinct set of the other sockets,
+ *   <object_table count="N" record_size="96" data="offset"/>   one record per object in .bin,
+ * instead of one <object> element each (Moana: 36M elements, hundreds of GB as a DOM).
+ * Objects with array sockets (motion) or attributes are written as full <object> elements. */
+
+struct XMLObjectRecord {
+	int32_t prototype;
+	uint32_t random_id;
+	int32_t pass_id;
+	float alpha;
+	float color[3];
+	float dupli_generated[3];
+	float dupli_uv[2];
+	float tfm[12]; /* Row major 3x4, identity when the transform is applied to the geometry. */
+};
+static_assert(sizeof(XMLObjectRecord) == 96, "XMLObjectRecord layout");
+
+static bool xml_object_instance_socket(const SocketType& socket)
+{
+	static const ustring names[] = {ustring("tfm"), ustring("random_id"), ustring("pass_id"),
+	                                ustring("alpha"), ustring("color"),
+	                                ustring("dupli_generated"), ustring("dupli_uv"),
+	                                ustring("asset_name")};
+	for (const ustring& name : names) {
+		if (socket.name == name) {
+			return true;
+		}
+	}
+	return false;
+}
+
+/* The key of the sockets that are not per-instance, or false when the object needs a full
+ * <object> element. */
+static bool xml_object_key(Object* ob, string& key)
+{
+	std::ostringstream ss;
+	/* The layout of the object attributes; their values go to the attribute blob. */
+	for (const ParamValue& pv : ob->attributes) {
+		ss << pv.name().string() << ':' << typedesc_to_cstr(pv.type()) << ':' << pv.nvalues() << ':'
+		   << int(pv.interp()) << ':' << pv.datasize() << ';';
+	}
+	ss << '|';
+	for (const SocketType& socket : ob->type->inputs) {
+		if (socket.type == SocketType::CLOSURE || socket.type == SocketType::UNDEFINED ||
+		    (socket.flags & SocketType::INTERNAL) || xml_object_instance_socket(socket)) {
+			continue;
+		}
+		if (socket.default_value && ob->has_default_value(socket)) {
+			continue;
+		}
+		ss << socket.name.string() << '=';
+		switch (socket.type) {
+		case SocketType::BOOLEAN: ss << ob->get_bool(socket); break;
+		case SocketType::INT: ss << ob->get_int(socket); break;
+		case SocketType::UINT: ss << ob->get_uint(socket); break;
+		case SocketType::UINT64: ss << ob->get_uint64(socket); break;
+		case SocketType::FLOAT: {
+			const float f = ob->get_float(socket);
+			uint32_t bits;
+			memcpy(&bits, &f, sizeof(bits));
+			ss << bits;
+			break;
+		}
+		case SocketType::ENUM:
+		case SocketType::STRING: ss << ob->get_string(socket); break;
+		case SocketType::NODE: ss << (const void*)ob->get_node(socket); break;
+		default:
+			return false;
+		}
+		ss << ';';
+	}
+	key = ss.str();
+	return true;
+}
+
+static void xml_object_record(Object* ob, int prototype, XMLObjectRecord& r)
+{
+	r.prototype = prototype;
+	r.random_id = ob->get_random_id();
+	r.pass_id = ob->get_pass_id();
+	r.alpha = ob->get_alpha();
+	const float3 c = ob->get_color();
+	r.color[0] = c.x; r.color[1] = c.y; r.color[2] = c.z;
+	const float3 g = ob->get_dupli_generated();
+	r.dupli_generated[0] = g.x; r.dupli_generated[1] = g.y; r.dupli_generated[2] = g.z;
+	const float2 uv = ob->get_dupli_uv();
+	r.dupli_uv[0] = uv.x; r.dupli_uv[1] = uv.y;
+	/* The transform of the object also when it was applied to the geometry, which is marked
+	 * transform_applied for the reader: the kernel takes the negative scale flag of the object
+	 * (SD_OBJECT_NEGATIVE_SCALE, flipped normals of mirrored geometry) from it. */
+	const Transform tfm = ob->get_tfm();
+	for (int i = 0; i < 3; i++) {
+		r.tfm[i * 4 + 0] = tfm[i][0];
+		r.tfm[i * 4 + 1] = tfm[i][1];
+		r.tfm[i * 4 + 2] = tfm[i][2];
+		r.tfm[i * 4 + 3] = tfm[i][3];
+	}
+}
+
+static void scene_write_xml_object_full(XMLWriteState& state, Object* object, xml_node node);
+
 void scene_write_xml_object(XMLWriteState& state, xml_node node)
 {
-//    Scene* scene = state.scene;
-//
-//    /* create mesh */
-//    Mesh* mesh = new Mesh();
-//    scene->geometry.push_back(mesh);
-//
-//    /* create object */
-//    Object* object = new Object();
-//    object->set_geometry(mesh);
-//    object->set_tfm(state.tfm);
-//
-//    xml_write_node(state, object, node);
-//
-//    scene->objects.push_back(object);
+	std::unordered_map<string, int> prototypes;
+	vector<XMLObjectRecord> records;
+	records.reserve(state.scene->objects.size());
+	/* The values of the object attributes of all table objects, in object order; the layout
+	 * is the <attribute> list of the prototype. */
+	vector<char> attr_values;
+	size_t num_full = 0;
 
-	for(Object * object: state.scene->objects) {
+	for (Object* object : state.scene->objects) {
+		string key;
+		if (!xml_object_key(object, key)) {
+			scene_write_xml_object_full(state, object, node);
+			num_full++;
+			xml_flush(state, node);
+			continue;
+		}
+		auto it = prototypes.find(key);
+		if (it == prototypes.end()) {
+			const int index = int(prototypes.size());
+			it = prototypes.emplace(key, index).first;
+			xml_node xml_proto = xml_write_node(state, object, node);
+			xml_proto.set_name("object_prototype");
+			xml_proto.append_attribute("index") = index;
+			for (const ParamValue& pv : object->attributes) {
+				xml_node node_attribute = xml_proto.append_child("attribute");
+				node_attribute.append_attribute("name") = pv.name().c_str();
+				node_attribute.append_attribute("type") = typedesc_to_cstr(pv.type());
+				node_attribute.append_attribute("nvalues") = pv.nvalues();
+				node_attribute.append_attribute("interp") = enum_to_str(pv.interp());
+				node_attribute.append_attribute("size") = std::to_string(pv.datasize()).c_str();
+			}
+			xml_flush(state, node);
+		}
+		XMLObjectRecord r;
+		xml_object_record(object, it->second, r);
+		records.push_back(r);
+		for (const ParamValue& pv : object->attributes) {
+			const char* p = reinterpret_cast<const char*>(pv.data());
+			attr_values.insert(attr_values.end(), p, p + pv.datasize());
+		}
+	}
+
+	if (!records.empty()) {
+		vector<char> data(records.size() * sizeof(XMLObjectRecord));
+		memcpy(data.data(), records.data(), data.size());
+		vector<XMLObjectRecord>().swap(records);
+		const size_t count = data.size() / sizeof(XMLObjectRecord);
+		xml_node table = node.append_child("object_table");
+		table.append_attribute("count") = std::to_string(count).c_str();
+		table.append_attribute("record_size") = std::to_string(sizeof(XMLObjectRecord)).c_str();
+		table.append_attribute("data") = write_vector_to_binary_file(state, data).c_str();
+		if (!attr_values.empty()) {
+			table.append_attribute("attr_data") =
+			    write_vector_to_binary_file(state, attr_values).c_str();
+		}
+		xml_flush(state, node, true);
+		fprintf(stderr,
+		        "XML export: %zu objects in a table with %zu prototypes (%zu bytes of attributes), "
+		        "%zu full objects.\n",
+		        count, prototypes.size(), attr_values.size(), num_full);
+	}
+}
+
+static void scene_write_xml_object_full(XMLWriteState& state, Object* object, xml_node node)
+{
+	{
 		xml_node xml_node_obj = xml_write_node(state, object, node);
+		/* xml_write_node() leaves the transform out when it was applied to the geometry, see
+		 * xml_object_record(). */
+		if (!xml_node_obj.find_child_by_attribute("socket", "name", "tfm")) {
+			xml_node socket = xml_node_obj.append_child("socket");
+			socket.append_attribute("name") = "tfm";
+			socket.append_attribute("ui_name") = "Transform";
+			socket.append_attribute("value") = "";
+			socket.append_attribute("type_name") = "transform";
+		}
+		xml_write_full_precision_transform(xml_node_obj, "tfm", object->get_tfm());
 
 		if (object->attributes.size() > 0) {
 			//AttributeSet attributes;
@@ -1295,23 +1551,39 @@ void scene_write_xml_object(XMLWriteState& state, xml_node node)
 
 /* Scene */
 
-void scene_write_xml_scene(XMLWriteState& state, xml_node scene_node)
+static void scene_write_xml_shaders(XMLWriteState& state, xml_node scene_node)
 {
-	///* default shaders */
-	//Shader* default_surface;
-	//Shader* default_volume;
-	//Shader* default_light;
-	//Shader* default_background;
-	//Shader* default_empty;
-
-	//unique_ptr_vector<Shader> shaders;
 	for (Shader* shader : state.scene->shaders) {
 		xml_node xml_shader = xml_write_node(state, shader, scene_node);
 		scene_write_xml_shader_graph(state, shader, xml_shader);
 	}
+}
 
+/* xml_write_node() prints transforms with 6 significant digits, millimetres at the scale of
+ * Moana's island; the camera gets its matrix with full float precision. */
+static void xml_write_full_precision_transform(xml_node xnode, const char* socket_name,
+                                               const Transform& tfm)
+{
+	for (xml_node socket : xnode.children("socket")) {
+		if (string_iequals(socket.attribute("name").value(), socket_name)) {
+			string value;
+			for (int i = 0; i < 3; i++) {
+				for (int j = 0; j < 4; j++) {
+					value += string_printf((i || j) ? " %.9g" : "%.9g", (double)tfm[i][j]);
+				}
+			}
+			socket.attribute("value") = value.c_str();
+		}
+	}
+}
+
+/* Everything but the shaders. */
+void scene_write_xml_scene(XMLWriteState& state, xml_node scene_node)
+{
 	//Camera* camera;
-	xml_write_node(state, state.scene->camera, scene_node).attribute("name") = "camera";
+	xml_node xml_camera = xml_write_node(state, state.scene->camera, scene_node);
+	xml_camera.attribute("name") = "camera";
+	xml_write_full_precision_transform(xml_camera, "matrix", state.scene->camera->get_matrix());
 	//Camera* dicing_camera;
 	xml_write_node(state, state.scene->dicing_camera, scene_node).attribute("name") = "dicing_camera";
 	//Film* film;
@@ -1436,57 +1708,128 @@ void scene_write_xml_scene(XMLWriteState& state, xml_node scene_node)
 		//}
 }
 
-/* Include */
+/* File */
 
-void scene_write_xml_include(XMLWriteState &state, const string& filename_xml)
-{
-	/* open XML document */
+/* The export runs in two steps around Scene::device_update():
+ *
+ *   scene_write_xml_begin()  before the shaders are compiled: opens the files and writes the
+ *                            shader graphs as the application built them. ShaderGraph::finalize()
+ *                            rewrites a graph in place (constant folding, the bump nodes of
+ *                            refine_bump_nodes() and bump_from_displacement(), whose flags are
+ *                            no sockets, the weights of transform_multi_closure()), so a graph
+ *                            written after it does not render the same when it is finalized
+ *                            again by the reader.
+ *   scene_write_xml_file()   after the update: the pixels of the images of those graphs (now
+ *                            loaded), then camera, film, background, integrator, geometry and
+ *                            objects.
+ *
+ * scene_write_xml_file() without scene_write_xml_begin() writes everything at once, the shader
+ * graphs as they are then. */
+
+struct XMLWriteSession {
+	Scene* scene = nullptr;
+	string filepath;
+	XMLWriteState state;
+	std::ofstream xml_file;
 	xml_document doc;
-	//xml_parse_result parse_result;
+	xml_node cycles;
+	vector<XMLPendingImage> images;
+};
+static XMLWriteSession* xml_session = nullptr;
 
-	//string path = path_join(state.base, src);
-	//parse_result = doc.load_file(path.c_str());
-
-	//if (parse_result) {
-		//XMLReadState substate = state;
-		//substate.base = path_dirname(path);
-
-	string filename_bin = string(filename_xml) + string(".bin");
-
-	// Open the file in binary write mode
-	state.file.open(filename_bin, std::ios::binary);
-	if (!state.file.is_open()) {
+static bool xml_open(XMLWriteSession& session, const string& filename_xml)
+{
+	const string filename_bin = filename_xml + string(".bin");
+	session.state.file.open(filename_bin, std::ios::binary);
+	if (!session.state.file.is_open()) {
 		std::cerr << "Error: Could not open file for writing: " << filename_bin << "\n";
+		return false;
+	}
+	session.xml_file.open(filename_xml, std::ios::binary);
+	if (!session.xml_file.is_open()) {
+		std::cerr << "Error: Could not open file for writing: " << filename_xml << "\n";
+		session.state.file.close();
+		return false;
+	}
+	session.state.xml = &session.xml_file;
+	/* The same text as doc.save_file() of the whole document, written in pieces. */
+	session.xml_file << "<?xml version=\"1.0\"?>\n<cycles>\n";
+	session.cycles = session.doc.append_child("cycles");
+	return true;
+}
+
+static void xml_close(XMLWriteSession& session)
+{
+	xml_flush(session.state, session.cycles, true);
+	session.xml_file << "</cycles>\n";
+	session.xml_file.close();
+	session.state.xml = nullptr;
+	session.state.file.close();
+}
+
+void scene_write_xml_begin(Scene* scene, const char* filepath)
+{
+	if (scene == nullptr || filepath == nullptr || filepath[0] == '\0')
+		return;
+
+	delete xml_session;
+	xml_session = new XMLWriteSession();
+	XMLWriteSession& session = *xml_session;
+	session.scene = scene;
+	session.filepath = filepath;
+	session.state.scene = scene;
+	if (!xml_open(session, session.filepath)) {
+		delete xml_session;
+		xml_session = nullptr;
 		return;
 	}
 
-	xml_node cycles = doc.append_child("cycles");
-	scene_write_xml_scene(state, cycles);
-	//}
-	//else {
-	//    fprintf(stderr, "%s read error: %s\n", src.c_str(), parse_result.description());
-	//    exit(EXIT_FAILURE);
-	//}
-
-	// Save the XML to a file
-	doc.save_file(filename_xml.c_str());
-
-	state.file.close();
+	/* The shaders stay in the document until scene_write_xml_file() adds the image pixels;
+	 * arrays of their sockets (ramps, curves) go to the binary file now. */
+	xml_pending_images = &session.images;
+	for (Shader* shader : scene->shaders) {
+		xml_node xml_shader = xml_write_node(session.state, shader, session.cycles);
+		scene_write_xml_shader_graph(session.state, shader, xml_shader);
+	}
+	xml_pending_images = nullptr;
+	fprintf(stderr, "XML export: %zu shader graphs written before the shader update.\n",
+	        scene->shaders.size());
 }
-
-/* File */
 
 void scene_write_xml_file(Scene* scene, const char* filepath)
 {
-	if (scene == nullptr || filepath == nullptr)
+	if (scene == nullptr || filepath == nullptr || filepath[0] == '\0')
 		return;
 
-	XMLWriteState state;
+	XMLWriteSession* session = xml_session;
+	xml_session = nullptr;
+	if (session && (session->scene != scene || session->filepath != filepath)) {
+		delete session;
+		session = nullptr;
+	}
 
-	state.scene = scene;
-	//std::string base = path_dirname(filepath);
+	if (session) {
+		for (XMLPendingImage& image : session->images) {
+			xml_write_image_node(session->state, image.xnode, image.handle);
+		}
+		session->images.clear();
+	}
+	else {
+		session = new XMLWriteSession();
+		session->scene = scene;
+		session->filepath = filepath;
+		session->state.scene = scene;
+		if (!xml_open(*session, session->filepath)) {
+			delete session;
+			return;
+		}
+		scene_write_xml_shaders(session->state, session->cycles);
+	}
 
-	scene_write_xml_include(state, filepath);	
+	xml_flush(session->state, session->cycles, true);
+	scene_write_xml_scene(session->state, session->cycles);
+	xml_close(*session);
+	delete session;
 }
 
 CCL_NAMESPACE_END

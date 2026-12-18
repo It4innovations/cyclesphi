@@ -133,6 +133,15 @@ class Geometry : public Node {
   /* Index into scene->geometry (only valid during update) */
   size_t index;
 
+  /* cyclesphi rafi: -1 when this geometry and all its objects are on all ranks (replicated),
+   * -2 while not assigned yet, otherwise the first rank in rafi_ranks
+   * (GeometryManager::rafi_assign_owners()). */
+  int rafi_owner = -2;
+  /* cyclesphi rafi: the ranks that hold the acceleration structure of this geometry (bit r:
+   * rank r), the ranks that own at least one of its objects (Object::rafi_owner). All bits for
+   * replicated geometry. */
+  uint64_t rafi_ranks = ~uint64_t(0);
+
   /* Constructor/Destructor */
   explicit Geometry(const NodeType *node_type, const Type type);
   ~Geometry() override;
@@ -305,6 +314,16 @@ class GeometryManager {
                                 Progress &progress);
 
   void device_update_bvh(Device *device, DeviceScene *dscene, Scene *scene, Progress &progress);
+
+ public:
+  /* cyclesphi rafi: assign the geometry and the objects to the ranks of data-parallel
+   * rendering (Geometry::rafi_ranks, Object::rafi_owner; Scene::device_update() calls it before
+   * the object indices are assigned), and build the ray routing grid of the ranks from the
+   * object bounds (integrator/rafi_exchange.h). */
+  void rafi_assign_owners(Device *device, Scene *scene);
+
+ protected:
+  void rafi_build_routing(Scene *scene);
 
   void device_update_displacement_images(Device *device, Scene *scene, Progress &progress);
 

@@ -11,7 +11,9 @@
 #  include "device/optix/util.h"  // IWYU pragma: keep
 #  include "kernel/osl/globals.h"
 
+#  include "util/map.h"
 #  include "util/task.h"
+#  include "util/thread.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -41,6 +43,11 @@ enum {
   PG_RGEN_EVAL_CURVE_SHADOW_TRANSPARENCY,
   PG_RGEN_INIT_FROM_CAMERA,
   PG_RGEN_EVAL_VOLUME_DENSITY,
+  /* cyclesphi rafi: data-parallel ray forwarding (kernel/integrator/rafi.h). */
+  PG_RGEN_RAFI_INTERSECT_CLOSEST_LOCAL,
+  PG_RGEN_RAFI_INTERSECT_CLOSEST_REMOTE,
+  PG_RGEN_RAFI_INTERSECT_SHADOW_LOCAL,
+  PG_RGEN_RAFI_INTERSECT_SHADOW_REMOTE,
 
   /* Miss */
   PG_MISS,
@@ -119,6 +126,14 @@ class OptiXDevice : public CUDADevice {
 
  private:
   OptixTraversableHandle tlas_handle = 0;
+
+  /* cyclesphi rafi: tracing the rays of other ranks (rafi_trace()), on a stream of its own with
+   * a copy of the launch parameters, concurrently with the integrator of this device. */
+  thread_mutex rafi_mutex;
+  CUstream rafi_stream = nullptr;
+  CUdeviceptr rafi_launch_params = 0;
+  int rafi_proxy_base = 0;
+  int rafi_proxy_capacity = 0;
   vector<unique_ptr<device_only_memory<char>>> delayed_free_bvh_memory;
   thread_mutex delayed_free_bvh_mutex;
 
@@ -155,6 +170,12 @@ class OptiXDevice : public CUDADevice {
   void update_launch_params(const size_t offset, void *data, const size_t data_size);
 
   unique_ptr<DeviceQueue> gpu_queue_create() override;
+
+  bool rafi_trace(DeviceKernel remote_kernel,
+                  device_ptr rays,
+                  device_ptr results,
+                  const int num_rays) override;
+  void rafi_set_proxy_states(const int base, const int capacity) override;
 
   OSLGlobals *get_cpu_osl_memory() override;
 };

@@ -27,6 +27,12 @@ KERNEL_DATA_ARRAY(Transform, object_motion_pass)
 KERNEL_DATA_ARRAY(DecomposedTransform, object_motion)
 KERNEL_DATA_ARRAY(uint, object_flag)
 KERNEL_DATA_ARRAY(uint, object_prim_offset)
+/* cyclesphi rafi: objects split across the ranks (scene/object.cpp, ObjectManager::rafi_*):
+ * a bit per object that is resident on this rank, the template object of every object, and
+ * the global object of every proxy object slot. */
+KERNEL_DATA_ARRAY(uint, object_rafi_resident)
+KERNEL_DATA_ARRAY(int, object_rafi_template)
+KERNEL_DATA_ARRAY(int, object_rafi_global)
 
 /* cameras */
 KERNEL_DATA_ARRAY(DecomposedTransform, camera_motion)

@@ -2,9 +2,18 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <set>
+
 #include "bvh/bvh.h"
 
 #include "device/device.h"
+
+#include "integrator/rafi_exchange.h"
 
 #include "scene/attribute.h"
 #include "scene/camera.h"
@@ -30,6 +39,7 @@
 #include "util/log.h"
 #include "util/progress.h"
 #include "util/task.h"
+#include "util/tbb.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -358,6 +368,654 @@ static void update_attribute_realloc_flags(uint32_t &device_update_flags,
   }
   if (attributes.modified(AttrKernelDataType::NORMAL)) {
     device_update_flags |= ATTR_NORMAL_NEEDS_REALLOC;
+  }
+}
+
+/* cyclesphi rafi: the scene is split by geometry, so that the bottom level structure of a
+ * geometry exists on one rank only, and every object (instance) goes to the rank of its geometry.
+ *
+ * Every rank builds the same scene and computes the same split on its own, without
+ * communication: geometry is grouped by a key computed from its content and instances (not by
+ * its position in the scene, which may differ between ranks), the groups are sorted by the key
+ * and assigned largest first to the rank with the least load (longest processing time first) on
+ * an estimate of the acceleration structure memory. A checksum of the split is compared between
+ * all ranks; if it differs, everything is replicated (correct, but nothing is split).
+ *
+ * Geometry whose shaders need local queries on the rank that shades the path (subsurface
+ * scattering, AO/bevel nodes, volumes) and lights are replicated on all ranks. Geometry that was
+ * assigned before keeps its rank. */
+
+static uint64_t rafi_hash(uint64_t h, const uint64_t value)
+{
+  /* splitmix64 step */
+  h ^= value + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+  h ^= h >> 30;
+  h *= 0xbf58476d1ce4e5b9ull;
+  h ^= h >> 27;
+  h *= 0x94d049bb133111ebull;
+  h ^= h >> 31;
+  return h;
+}
+
+static uint64_t rafi_hash_float(const uint64_t h, const float value)
+{
+  uint32_t bits;
+  memcpy(&bits, &value, sizeof(bits));
+  return rafi_hash(h, bits);
+}
+
+static size_t rafi_num_primitives(const Geometry *geom)
+{
+  if (geom->is_mesh() || geom->is_volume()) {
+    return static_cast<const Mesh *>(geom)->num_triangles();
+  }
+  if (geom->is_hair()) {
+    return static_cast<const Hair *>(geom)->num_segments();
+  }
+  if (geom->is_pointcloud()) {
+    return static_cast<const PointCloud *>(geom)->num_points();
+  }
+  return 0;
+}
+
+/* A few coordinates of the positions of the geometry, for the key. */
+static uint64_t rafi_hash_points(uint64_t h, const Geometry *geom)
+{
+  const Attribute *attr = geom->attributes.find(ATTR_STD_POSITION);
+  const float *data = (attr && attr->center.data) ? static_cast<const float *>(attr->center.data) :
+                                                    nullptr;
+  /* At least three floats per element, whatever the padding. */
+  const size_t num = data ? size_t(attr->size) * 3 : 0;
+  h = rafi_hash(h, num);
+  if (num > 0) {
+    for (const size_t i : {size_t(0), num / 3, num / 2, (2 * num) / 3, num - 1}) {
+      h = rafi_hash_float(h, data[i]);
+    }
+  }
+  return h;
+}
+
+/* Environment settings of the split, read once. */
+static double rafi_env_double(const char *name, const double fallback)
+{
+  const char *value = getenv(name);
+  return (value && value[0]) ? atof(value) : fallback;
+}
+
+/* The key of an object: its geometry and its transform, so that it does not depend on the
+ * position of the object in the scene. */
+static uint64_t rafi_object_key(const uint64_t geometry_key, const Object *object)
+{
+  const Transform &tfm = object->get_tfm();
+  uint64_t h = geometry_key;
+  for (const float value : {tfm.x.w, tfm.y.w, tfm.z.w, tfm.x.x, tfm.y.y, tfm.z.z, tfm.x.y}) {
+    h = rafi_hash_float(h, value);
+  }
+  return h;
+}
+
+namespace {
+
+struct RafiSplitItem {
+  float center[3];
+  float weight;
+  uint64_t key;
+  int object;
+};
+
+/* Recursive bisection of the object centers: ranks [first_rank, first_rank + num_ranks) get the
+ * items [begin, end), split along the longest axis of their centers at the weighted median, in
+ * the proportion of the number of ranks on each side. */
+void rafi_split_items(RafiSplitItem *begin,
+                      RafiSplitItem *end,
+                      const int first_rank,
+                      const int num_ranks,
+                      vector<int> &owners)
+{
+  if (num_ranks <= 1 || end - begin <= 1) {
+    for (RafiSplitItem *it = begin; it != end; ++it) {
+      owners[it->object] = first_rank;
+    }
+    return;
+  }
+  BoundBox bounds = BoundBox::empty;
+  double total = 0.0;
+  for (RafiSplitItem *it = begin; it != end; ++it) {
+    bounds.grow(make_float3(it->center[0], it->center[1], it->center[2]));
+    total += it->weight;
+  }
+  const float3 size = bounds.size();
+  const int axis = (size.x >= size.y && size.x >= size.z) ? 0 : (size.y >= size.z ? 1 : 2);
+  std::sort(begin, end, [axis](const RafiSplitItem &a, const RafiSplitItem &b) {
+    if (a.center[axis] != b.center[axis]) {
+      return a.center[axis] < b.center[axis];
+    }
+    return a.key < b.key;
+  });
+  const int num_left = num_ranks / 2;
+  const double target = total * double(num_left) / double(num_ranks);
+  double sum = 0.0;
+  RafiSplitItem *mid = begin;
+  while (mid != end - 1 && sum + 0.5 * mid->weight < target) {
+    sum += mid->weight;
+    ++mid;
+  }
+  if (mid == begin) {
+    ++mid;
+  }
+  rafi_split_items(begin, mid, first_rank, num_left, owners);
+  rafi_split_items(mid, end, first_rank + num_left, num_ranks - num_left, owners);
+}
+
+}  // namespace
+
+void GeometryManager::rafi_assign_owners(Device *device, Scene *scene)
+{
+  RafiExchange *exchange = RafiExchange::get();
+  const int num_ranks = device->info.rafi_size;
+  if (exchange == nullptr || num_ranks <= 1) {
+    return;
+  }
+
+  const size_t num_geometry = scene->geometry.size();
+  for (size_t i = 0; i < num_geometry; i++) {
+    scene->geometry[i]->index = i;
+  }
+  bool any_new = false, any_old = false;
+  for (const Object *object : scene->objects) {
+    (object->rafi_owner == -2 ? any_new : any_old) = true;
+  }
+  for (const Geometry *geom : scene->geometry) {
+    if (geom->rafi_owner == -2) {
+      any_new = true;
+    }
+  }
+  if (!any_new) {
+    return;
+  }
+
+  /* Instances per geometry and a key of the instances (sum of their translations). */
+  vector<size_t> num_instances(num_geometry, 0);
+  vector<double> instance_sum(num_geometry * 3, 0.0);
+  for (Object *object : scene->objects) {
+    Geometry *geom = object->get_geometry();
+    if (geom) {
+      num_instances[geom->index]++;
+      const Transform &tfm = object->get_tfm();
+      instance_sum[geom->index * 3 + 0] += tfm.x.w;
+      instance_sum[geom->index * 3 + 1] += tfm.y.w;
+      instance_sum[geom->index * 3 + 2] += tfm.z.w;
+    }
+  }
+
+  /* Rough OptiX acceleration structure sizes: of the geometry, and of one instance. */
+  constexpr double instance_cost = 160.0;
+  auto blas_cost = [](const Geometry *geom) -> double {
+    return double(rafi_num_primitives(geom)) * 64.0;
+  };
+  auto cost = [&](const Geometry *geom) -> double {
+    return blas_cost(geom) + double(num_instances[geom->index]) * instance_cost;
+  };
+  auto needs_replication = [](const Geometry *geom) -> bool {
+    if (geom->is_light()) {
+      return true;
+    }
+    for (const Node *node : geom->get_used_shaders()) {
+      const Shader *shader = static_cast<const Shader *>(node);
+      if (shader->has_volume || shader->has_surface_bssrdf || shader->has_surface_raytrace) {
+        return true;
+      }
+    }
+    return false;
+  };
+  vector<uint64_t> keys(num_geometry);
+  for (Geometry *geom : scene->geometry) {
+    uint64_t h = rafi_hash(0, uint64_t(geom->geometry_type));
+    h = rafi_hash(h, rafi_num_primitives(geom));
+    h = rafi_hash(h, num_instances[geom->index]);
+    h = rafi_hash(h, geom->name.hash());
+    h = rafi_hash_points(h, geom);
+    for (int a = 0; a < 3; a++) {
+      h = rafi_hash_float(h, float(instance_sum[geom->index * 3 + a]));
+    }
+    keys[geom->index] = h;
+  }
+  const uint64_t all_ranks = (num_ranks >= 64) ? ~uint64_t(0) :
+                                                 ((uint64_t(1) << num_ranks) - 1);
+
+  if (any_old) {
+    /* Objects added to a scene that was split before: a new object goes to a rank that holds
+     * the structure of its geometry already (that structure is not rebuilt), new geometry to
+     * the rank of its key. */
+    for (Geometry *geom : scene->geometry) {
+      if (geom->rafi_owner == -2) {
+        if (needs_replication(geom)) {
+          geom->rafi_owner = -1;
+          geom->rafi_ranks = ~uint64_t(0);
+        }
+        else {
+          geom->rafi_owner = int(keys[geom->index] % uint64_t(num_ranks));
+          geom->rafi_ranks = uint64_t(1) << geom->rafi_owner;
+        }
+      }
+    }
+    for (Object *object : scene->objects) {
+      if (object->rafi_owner == -2) {
+        const Geometry *geom = object->get_geometry();
+        object->rafi_owner = (geom == nullptr || geom->rafi_owner < 0) ? -1 : geom->rafi_owner;
+      }
+    }
+    return;
+  }
+
+  /* CYCLES_RAFI_SPLIT=geometry: the earlier split, every geometry with all its objects on one
+   * rank, longest processing time first on the cost. Default (object): a spatial split of the
+   * objects (recursive bisection of their centers), so that the part of each rank is a
+   * contiguous region of the scene and most rays stay on their rank; the structure of a
+   * geometry is built on every rank that owns one of its objects. */
+  const char *split_env = getenv("CYCLES_RAFI_SPLIT");
+  const bool split_geometry = split_env && string(split_env) == "geometry";
+
+  /* Replication. Geometry whose shading traces rays (and lights) must be on every rank. The
+   * cheapest geometry, up to CYCLES_RAFI_REPLICATE (default 1 %) of the total cost, is
+   * replicated too: it costs little memory, and a ray that can only hit replicated geometry is
+   * never forwarded. */
+  double total_cost = 0.0;
+  for (const Geometry *geom : scene->geometry) {
+    total_cost += cost(geom);
+  }
+  vector<char> replicated(num_geometry, 0);
+  vector<const Geometry *> candidates;
+  for (const Geometry *geom : scene->geometry) {
+    if (needs_replication(geom)) {
+      replicated[geom->index] = 1;
+    }
+    else {
+      candidates.push_back(geom);
+    }
+  }
+  std::sort(candidates.begin(), candidates.end(), [&](const Geometry *a, const Geometry *b) {
+    const double ca = cost(a), cb = cost(b);
+    return (ca != cb) ? ca < cb : keys[a->index] < keys[b->index];
+  });
+  const double replicate_budget = rafi_env_double("CYCLES_RAFI_REPLICATE", 0.01) * total_cost;
+  double replicated_cost = 0.0;
+  size_t num_replicated = 0;
+  for (const Geometry *geom : candidates) {
+    if (replicated_cost + cost(geom) > replicate_budget) {
+      break;
+    }
+    replicated_cost += cost(geom);
+    replicated[geom->index] = 1;
+  }
+  replicated_cost = 0.0;
+  for (const Geometry *geom : scene->geometry) {
+    if (replicated[geom->index]) {
+      replicated_cost += cost(geom);
+      num_replicated++;
+    }
+  }
+
+  vector<int> owners(scene->objects.size(), -1);
+  if (split_geometry) {
+    /* Geometry with the same key goes to the same rank. */
+    struct Group {
+      uint64_t key = 0;
+      double cost = 0.0;
+      vector<Geometry *> geometry;
+    };
+    std::map<uint64_t, Group> groups;
+    for (Geometry *geom : scene->geometry) {
+      if (!replicated[geom->index]) {
+        Group &group = groups[keys[geom->index]];
+        group.key = keys[geom->index];
+        group.cost += cost(geom);
+        group.geometry.push_back(geom);
+      }
+    }
+    vector<Group *> sorted;
+    for (auto &it : groups) {
+      sorted.push_back(&it.second);
+    }
+    std::sort(sorted.begin(), sorted.end(), [](const Group *a, const Group *b) {
+      return (a->cost != b->cost) ? a->cost > b->cost : a->key < b->key;
+    });
+    vector<double> load(num_ranks, 0.0);
+    vector<int> geometry_owner(num_geometry, -1);
+    for (Group *group : sorted) {
+      const int owner = int(std::min_element(load.begin(), load.end()) - load.begin());
+      for (Geometry *geom : group->geometry) {
+        geometry_owner[geom->index] = owner;
+      }
+      load[owner] += group->cost;
+    }
+    for (size_t i = 0; i < scene->objects.size(); i++) {
+      const Geometry *geom = scene->objects[i]->get_geometry();
+      owners[i] = geom ? geometry_owner[geom->index] : -1;
+    }
+  }
+  else {
+    /* The object bounds are computed after the structures are built; the split needs them
+     * now. */
+    const bool motion_blur = scene->need_motion() == Scene::MOTION_BLUR;
+    parallel_for(size_t(0), num_geometry, [&](const size_t i) {
+      Geometry *geom = scene->geometry[i];
+      if (!replicated[i]) {
+        geom->compute_bounds();
+      }
+    });
+    vector<RafiSplitItem> items;
+    items.reserve(scene->objects.size());
+    for (size_t i = 0; i < scene->objects.size(); i++) {
+      Object *object = scene->objects[i];
+      const Geometry *geom = object->get_geometry();
+      if (geom == nullptr || replicated[geom->index]) {
+        continue;
+      }
+      object->compute_bounds(motion_blur);
+      const BoundBox &b = object->bounds;
+      const float3 c = b.valid() ? b.center() :
+                                   make_float3(object->get_tfm().x.w,
+                                               object->get_tfm().y.w,
+                                               object->get_tfm().z.w);
+      RafiSplitItem item;
+      item.center[0] = c.x;
+      item.center[1] = c.y;
+      item.center[2] = c.z;
+      /* The structure of a geometry shared by its instances. */
+      item.weight = float(instance_cost +
+                          blas_cost(geom) / double(max(num_instances[geom->index], size_t(1))));
+      item.key = rafi_object_key(keys[geom->index], object);
+      item.object = int(i);
+      items.push_back(item);
+    }
+    rafi_split_items(items.data(), items.data() + items.size(), 0, num_ranks, owners);
+  }
+
+  /* Objects and the ranks of their geometry. */
+  for (Geometry *geom : scene->geometry) {
+    geom->rafi_ranks = replicated[geom->index] ? ~uint64_t(0) : uint64_t(0);
+  }
+  for (size_t i = 0; i < scene->objects.size(); i++) {
+    Object *object = scene->objects[i];
+    Geometry *geom = object->get_geometry();
+    if (geom == nullptr || replicated[geom->index]) {
+      object->rafi_owner = -1;
+      continue;
+    }
+    object->rafi_owner = owners[i];
+    geom->rafi_ranks |= uint64_t(1) << owners[i];
+  }
+  for (Geometry *geom : scene->geometry) {
+    if (replicated[geom->index]) {
+      geom->rafi_owner = -1;
+    }
+    else if (geom->rafi_ranks == 0) {
+      /* No objects: nothing to trace. */
+      geom->rafi_owner = int(keys[geom->index] % uint64_t(num_ranks));
+      geom->rafi_ranks = uint64_t(1) << geom->rafi_owner;
+    }
+    else {
+      int first = 0;
+      while (!((geom->rafi_ranks >> first) & 1)) {
+        first++;
+      }
+      geom->rafi_owner = first;
+    }
+  }
+
+  /* All ranks must have the same split. The checksum does not depend on the order of the
+   * objects and geometry. */
+  uint64_t checksum = rafi_hash(rafi_hash(0, num_geometry), scene->objects.size());
+  for (Geometry *geom : scene->geometry) {
+    checksum += rafi_hash(keys[geom->index], geom->rafi_ranks & all_ranks);
+  }
+  for (Object *object : scene->objects) {
+    const Geometry *geom = object->get_geometry();
+    if (geom) {
+      checksum += rafi_hash(rafi_object_key(keys[geom->index], object),
+                            uint64_t(object->rafi_owner + 3));
+    }
+  }
+  uint64_t checksum_min = 0, checksum_max = 0;
+  exchange->allreduce_min_max(checksum, &checksum_min, &checksum_max);
+  if (checksum_min != checksum_max) {
+    fprintf(stderr,
+            "rafi: rank %d: the scene or its split differs between the ranks, all geometry is "
+            "replicated\n",
+            device->info.rafi_rank);
+    for (Geometry *geom : scene->geometry) {
+      geom->rafi_owner = -1;
+      geom->rafi_ranks = ~uint64_t(0);
+    }
+    for (Object *object : scene->objects) {
+      object->rafi_owner = -1;
+    }
+    return;
+  }
+
+  /* Report the split. */
+  if (device->info.rafi_rank == 0) {
+    vector<size_t> geoms(num_ranks, 0), objects(num_ranks, 0), prims(num_ranks, 0);
+    vector<double> load(num_ranks, 0.0);
+    double unique_blas = 0.0, all_blas = 0.0;
+    for (const Geometry *geom : scene->geometry) {
+      if (replicated[geom->index]) {
+        continue;
+      }
+      unique_blas += blas_cost(geom);
+      for (int r = 0; r < num_ranks; r++) {
+        if ((geom->rafi_ranks >> r) & 1) {
+          geoms[r]++;
+          prims[r] += rafi_num_primitives(geom);
+          load[r] += blas_cost(geom);
+          all_blas += blas_cost(geom);
+        }
+      }
+    }
+    for (const Object *object : scene->objects) {
+      if (object->rafi_owner >= 0) {
+        objects[object->rafi_owner]++;
+        load[object->rafi_owner] += instance_cost;
+      }
+    }
+    fprintf(stderr,
+            "rafi: split by %s: %zu geometries, %zu objects; structures of %.1f %% of the split "
+            "geometry are on more than one rank\n",
+            split_geometry ? "geometry" : "object (spatial)",
+            num_geometry,
+            scene->objects.size(),
+            unique_blas > 0.0 ? 100.0 * (all_blas - unique_blas) / unique_blas : 0.0);
+    for (int i = 0; i < num_ranks; i++) {
+      fprintf(stderr,
+              "rafi: rank %d: %zu geometries, %zu objects, %zu primitives, est. acceleration "
+              "structures %.2f GB\n",
+              i,
+              geoms[i],
+              objects[i],
+              prims[i],
+              load[i] / (1024.0 * 1024.0 * 1024.0));
+    }
+    fprintf(stderr,
+            "rafi: replicated on all ranks: %zu geometries, est. %.2f GB\n",
+            num_replicated,
+            replicated_cost / (1024.0 * 1024.0 * 1024.0));
+  }
+}
+
+/* cyclesphi rafi: the ranks whose part of the scene a ray can hit. A grid over the bounds of the
+ * split objects with a bit mask of ranks per cell; a ray is only forwarded to the ranks of the
+ * cells it crosses (the destinations of rafi's emitOutgoing()). Objects much larger than the
+ * region where most objects are (an ocean plane around an island) would stretch the grid over
+ * empty space, so they are kept out of it and tested as a short list of boxes instead.
+ * Replicated geometry is not routed, every rank traces it locally. */
+void GeometryManager::rafi_build_routing(Scene *scene)
+{
+  RafiExchange *exchange = RafiExchange::get();
+  if (exchange == nullptr || exchange->size() <= 1) {
+    return;
+  }
+
+  vector<const Object *> split;
+  for (const Object *object : scene->objects) {
+    if (object->rafi_owner >= 0) {
+      split.push_back(object);
+    }
+  }
+
+  /* The region where most objects are: the 1st to 99th percentile of the object centers along
+   * each axis (from a sample of at most 2^20 objects). */
+  BoundBox core = BoundBox::empty;
+  {
+    const size_t stride = max(split.size() >> 20, size_t(1));
+    vector<float> c[3];
+    for (size_t i = 0; i < split.size(); i += stride) {
+      const BoundBox &b = split[i]->bounds;
+      if (b.valid()) {
+        const float3 center = b.center();
+        c[0].push_back(center.x);
+        c[1].push_back(center.y);
+        c[2].push_back(center.z);
+      }
+    }
+    if (!c[0].empty()) {
+      float lo[3], hi[3];
+      for (int a = 0; a < 3; a++) {
+        const size_t n = c[a].size();
+        std::nth_element(c[a].begin(), c[a].begin() + n / 100, c[a].end());
+        lo[a] = c[a][n / 100];
+        std::nth_element(c[a].begin(), c[a].begin() + (n - 1 - n / 100), c[a].end());
+        hi[a] = c[a][n - 1 - n / 100];
+      }
+      core = BoundBox(make_float3(lo[0], lo[1], lo[2]), make_float3(hi[0], hi[1], hi[2]));
+    }
+  }
+
+  /* Large objects: larger than the core region along at least two axes. */
+  /* CYCLES_RAFI_LARGE=0: no large objects, all in the grid (for comparisons). */
+  const int max_large = (rafi_env_double("CYCLES_RAFI_LARGE", 1.0) != 0.0) ? 64 : 0;
+  vector<const Object *> large;
+  if (core.valid()) {
+    const float3 core_size = core.size();
+    for (const Object *object : split) {
+      const BoundBox &b = object->bounds;
+      if (!b.valid()) {
+        continue;
+      }
+      const float3 s = b.size();
+      const int num_axes = int(s.x > core_size.x) + int(s.y > core_size.y) +
+                           int(s.z > core_size.z);
+      if (num_axes >= 2) {
+        large.push_back(object);
+      }
+    }
+    if (large.size() > size_t(max(max_large, 0))) {
+      /* The largest ones only. */
+      std::sort(large.begin(), large.end(), [](const Object *a, const Object *b) {
+        const float sa = len(a->bounds.size()), sb = len(b->bounds.size());
+        return (sa != sb) ? sa > sb : a->rafi_owner < b->rafi_owner;
+      });
+      large.resize(max_large);
+    }
+  }
+  std::set<const Object *> large_set(large.begin(), large.end());
+
+  BoundBox all = BoundBox::empty;
+  for (const Object *object : split) {
+    if (object->bounds.valid() && large_set.count(object) == 0) {
+      all.grow(object->bounds);
+    }
+  }
+
+  int res[3] = {1, 1, 1};
+  if (!all.valid()) {
+    all = BoundBox(zero_float3(), one_float3());
+  }
+  const float3 extent = all.size();
+  const float pad = 1e-4f * max(max(extent.x, extent.y), max(extent.z, 1e-6f));
+  all.min -= make_float3(pad);
+  all.max += make_float3(pad);
+  const float3 size = all.size();
+  /* About CYCLES_RAFI_GRID_CELLS (default 2^21) cubic cells, at most 1024 along an axis. */
+  const double num_target = max(rafi_env_double("CYCLES_RAFI_GRID_CELLS", double(1 << 21)), 1.0);
+  const double volume = max(double(size.x), 1e-9) * max(double(size.y), 1e-9) *
+                        max(double(size.z), 1e-9);
+  const double cell = std::cbrt(volume / num_target);
+  const float sizes[3] = {size.x, size.y, size.z};
+  for (int a = 0; a < 3; a++) {
+    res[a] = clamp(int(std::ceil(double(sizes[a]) / cell)), 1, 1024);
+  }
+  const float3 cell_size = make_float3(size.x / res[0], size.y / res[1], size.z / res[2]);
+
+  const size_t num_cells = size_t(res[0]) * size_t(res[1]) * size_t(res[2]);
+  vector<uint64_t> masks(num_cells + 1, 0);
+  vector<float> boxes;
+  vector<uint64_t> box_masks;
+  for (const Object *object : split) {
+    const uint64_t bit = uint64_t(1) << object->rafi_owner;
+    const BoundBox &b = object->bounds;
+    if (!b.valid()) {
+      /* Unknown extent: every ray goes to the owner. */
+      masks[num_cells] |= bit;
+      continue;
+    }
+    if (large_set.count(object)) {
+      for (const float value :
+           {b.min.x - pad, b.min.y - pad, b.min.z - pad, b.max.x + pad, b.max.y + pad, b.max.z + pad})
+      {
+        boxes.push_back(value);
+      }
+      box_masks.push_back(bit);
+      continue;
+    }
+    const float3 lo = (b.min - make_float3(pad) - all.min) / cell_size;
+    const float3 hi = (b.max + make_float3(pad) - all.min) / cell_size;
+    const int x0 = clamp(int(lo.x), 0, res[0] - 1), x1 = clamp(int(hi.x), 0, res[0] - 1);
+    const int y0 = clamp(int(lo.y), 0, res[1] - 1), y1 = clamp(int(hi.y), 0, res[1] - 1);
+    const int z0 = clamp(int(lo.z), 0, res[2] - 1), z1 = clamp(int(hi.z), 0, res[2] - 1);
+    for (int z = z0; z <= z1; z++) {
+      for (int y = y0; y <= y1; y++) {
+        uint64_t *row = masks.data() + (size_t(z) * res[1] + y) * res[0];
+        for (int x = x0; x <= x1; x++) {
+          row[x] |= bit;
+        }
+      }
+    }
+  }
+
+  exchange->set_routing(all.min, all.max, res, masks, boxes, box_masks);
+
+  if (exchange->rank() == 0) {
+    const int num_ranks = exchange->size();
+    vector<size_t> cells(num_ranks, 0);
+    size_t num_occupied = 0, num_shared = 0;
+    for (size_t i = 0; i < num_cells; i++) {
+      for (int r = 0; r < num_ranks; r++) {
+        cells[r] += (masks[i] >> r) & 1;
+      }
+      num_occupied += masks[i] != 0;
+      num_shared += (masks[i] & (masks[i] - 1)) != 0;
+    }
+    string text;
+    for (int r = 0; r < num_ranks; r++) {
+      text += string_printf(" %d:%.1f%%", r, 100.0 * double(cells[r]) / double(num_cells));
+    }
+    fprintf(stderr,
+            "rafi: routing grid %dx%dx%d over (%g %g %g) - (%g %g %g), cells occupied per "
+            "rank%s, %.1f %% of the occupied cells shared by several ranks; %zu large objects "
+            "as boxes\n",
+            res[0],
+            res[1],
+            res[2],
+            double(all.min.x),
+            double(all.min.y),
+            double(all.min.z),
+            double(all.max.x),
+            double(all.max.y),
+            double(all.max.z),
+            text.c_str(),
+            num_occupied ? 100.0 * double(num_shared) / double(num_occupied) : 0.0,
+            large.size());
   }
 }
 
@@ -1079,6 +1737,11 @@ void GeometryManager::device_update(Device *device,
    * change. */
   bool need_update_scene_bvh = (scene->bvh == nullptr ||
                                 (update_flags & (TRANSFORM_MODIFIED | VISIBILITY_MODIFIED)) != 0);
+
+  /* cyclesphi rafi: split the scene across the ranks before their structures are built. */
+  if (device->info.use_rafi) {
+    rafi_assign_owners(device, scene);
+  }
   {
     const scoped_callback_timer timer([scene](double time) {
       if (scene->update_stats) {
@@ -1130,6 +1793,11 @@ void GeometryManager::device_update(Device *device,
     for (Object *object : scene->objects) {
       object->compute_bounds(motion_blur);
     }
+  }
+
+  /* cyclesphi rafi: ray routing between the ranks, from the object bounds. */
+  if (device->info.use_rafi && device->info.rafi_size > 1) {
+    rafi_build_routing(scene);
   }
 
   if (progress.get_cancel()) {

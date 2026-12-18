@@ -33,6 +33,10 @@ void scene_write_xml_scene(Scene *scene, xml_node scene_node);
 void scene_write_xml_include(Scene *scene, const string& src);
 #endif
 
+/* Export of the scene to Cycles XML (CYCLES_XML_PATH): scene_write_xml_begin() at the start of
+ * Scene::device_update() writes the shader graphs before they are compiled, scene_write_xml_file()
+ * at its end the rest (scene_write_xml.cpp). */
+void scene_write_xml_begin(Scene* scene, const char* filepath);
 void scene_write_xml_file(Scene* scene, const char* filepath);
 
 CCL_NAMESPACE_END

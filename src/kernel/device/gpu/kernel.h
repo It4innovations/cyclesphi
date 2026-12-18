@@ -39,6 +39,7 @@
 #include "kernel/integrator/shade_shadow.h"
 #include "kernel/integrator/shade_surface.h"
 #include "kernel/integrator/shade_volume.h"
+#include "kernel/integrator/rafi.h"
 
 #include "kernel/bake/bake.h"
 
@@ -249,6 +250,91 @@ ccl_gpu_kernel_postfix
 #  endif
 
 #endif
+
+/* cyclesphi rafi: MERGE and FINISH steps of the data-parallel intersection kernels, see
+ * kernel/integrator/rafi.h. The LOCAL and REMOTE steps are OptiX ray generation programs. */
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_rafi_intersect_closest_merge,
+                             const ccl_global RafiRay *rays,
+                             const ccl_global RafiClosestResult *remote_results,
+                             const ccl_global int *head,
+                             const ccl_global int *next,
+                             ccl_global RafiHit *best_hits,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    /* The results of all other ranks for this ray, as a list (index + 1, 0 ends it). */
+    const ccl_global RafiClosestResult *winner = nullptr;
+    for (int r = head[global_index]; r != 0; r = next[r - 1]) {
+      if (ccl_gpu_kernel_call(integrator_rafi_intersect_closest_merge(
+              &remote_results[r - 1].hit, best_hits + global_index)))
+      {
+        winner = remote_results + (r - 1);
+      }
+    }
+    const int state = rays[global_index].state;
+    ccl_gpu_kernel_call(
+        integrator_rafi_intersect_closest_proxy(nullptr, state, winner, best_hits + global_index));
+    ccl_gpu_kernel_call(integrator_rafi_closest_unpark(state));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_rafi_intersect_closest_finish,
+                             const ccl_global RafiRay *rays,
+                             ccl_global float *render_buffer,
+                             const ccl_global RafiHit *best_hits,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    /* The path index list of the LOCAL step may be overwritten by now, the ray has it. */
+    const int state = rays[global_index].state;
+    ccl_gpu_kernel_call(integrator_rafi_intersect_closest_finish(
+        nullptr, state, render_buffer, best_hits + global_index));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_rafi_intersect_shadow_merge,
+                             ccl_global RafiRay *rays,
+                             const ccl_global RafiShadowResult *results,
+                             const ccl_global int *head,
+                             const ccl_global int *next,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    for (int r = head[global_index]; r != 0; r = next[r - 1]) {
+      ccl_gpu_kernel_call(integrator_rafi_intersect_shadow_merge(
+          nullptr, rays + global_index, results + (r - 1)));
+    }
+    ccl_gpu_kernel_call(integrator_rafi_shadow_unpark(rays[global_index].state));
+  }
+}
+ccl_gpu_kernel_postfix
+
+ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
+    ccl_gpu_kernel_signature(integrator_rafi_intersect_shadow_finish,
+                             const ccl_global RafiRay *rays,
+                             const int work_size)
+{
+  const int global_index = ccl_gpu_global_id_x();
+
+  if (ccl_gpu_kernel_within_bounds(global_index, work_size)) {
+    const int state = rays[global_index].state;
+    ccl_gpu_kernel_call(
+        integrator_rafi_intersect_shadow_finish(nullptr, state, rays + global_index));
+  }
+}
+ccl_gpu_kernel_postfix
 
 ccl_gpu_kernel(GPU_KERNEL_BLOCK_NUM_THREADS, GPU_KERNEL_MAX_REGISTERS)
     ccl_gpu_kernel_signature(integrator_shade_background,

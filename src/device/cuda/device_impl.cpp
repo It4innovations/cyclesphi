@@ -4,6 +4,7 @@
 
 #ifdef WITH_CUDA
 
+#  include <atomic>
 #  include <cstdio>
 #  include <cstdlib>
 #  include <cstring>
@@ -32,8 +33,6 @@
 CCL_NAMESPACE_BEGIN
 
 class CUDADevice;
-
-CUDADevice* CUDADevice::main_device = nullptr;
 
 bool CUDADevice::have_precompiled_kernels()
 {
@@ -67,11 +66,6 @@ CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler,
   first_error = true;
 
   cuDevId = info.num;
-
-  main_device = nullptr;
-  if (info.num == 0) {
-	  main_device = this;
-  }
 
   cuDevice = 0;
   cuContext = nullptr;
@@ -137,6 +131,33 @@ CUDADevice::CUDADevice(const DeviceInfo &info, Stats &stats, Profiler &profiler,
   cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cuDevId);
   cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cuDevId);
   cuDevArchitecture = major * 100 + minor * 10;
+
+  /* cyclesphi rafi: the ray exchange allocates its queues with the CUDA runtime when the first
+   * render starts, after the scene filled the GPU. Keep room for them: rafi's queues and sort
+   * buffers, the incoming rays and results, (ranks - 1) * 2 * states messages, and the result
+   * arrays of the path states. CYCLES_RAFI_HEADROOM_MB overrides the estimate. */
+  if (can_map_host && info.use_rafi && info.rafi_size > 1) {
+    size_t headroom = 0;
+    const char *env = getenv("CYCLES_RAFI_HEADROOM_MB");
+    if (env) {
+      headroom = size_t(atoll(env)) * 1024 * 1024;
+    }
+    else {
+      size_t states = size_t(max(get_num_multiprocessors() *
+                                     get_max_num_threads_per_multiprocessor(),
+                                 65536)) *
+                      16;
+      const char *factor = getenv("CYCLES_CONCURRENT_STATES_FACTOR");
+      if (factor && atof(factor) > 0.0) {
+        states = max(size_t(double(states) * atof(factor)), size_t(1024));
+      }
+      const size_t messages = size_t(info.rafi_size - 1) * 2 * states;
+      headroom = messages * 720 + 256 * 1024 * 1024LL;
+    }
+    device_image_headroom += headroom;
+    LOG_INFO << "rafi: keeping " << string_human_readable_size(headroom)
+             << " of device memory free for the ray exchange";
+  }
 }
 
 CUDADevice::~CUDADevice()
@@ -575,461 +596,104 @@ void CUDADevice::get_device_memory_info(size_t &total, size_t &free)
   cuMemGetInfo(&free, &total);
 }
 
-bool CUDADevice::check_managed_memory(const char * /*_name*/)
+/* cyclesphi: unified memory multi-GPU, the "Basic" data distribution of Jaros et al., "GPU
+ * Accelerated Path Tracing of Massive Scenes", ACM TOG 40(2), 2021.
+ *
+ * The multi device makes one GPU of a peer island (the owner) allocate each scene buffer for
+ * the whole island. That allocation is a single cuMemAllocManaged range. It is cut into chunks
+ * of CYCLES_ANARI_UM_CHUNK_MB (default 2 MB) which are assigned to the GPUs of the island in
+ * round-robin order as their preferred location; the round-robin counter runs on across
+ * allocations, so small buffers are spread as well. Every GPU of the island is set as
+ * accessed-by for the whole range: it maps all chunks and reads the remote ones directly over
+ * NVLink / PCIe P2P instead of migrating them. The chunks are prefetched to their GPU right
+ * after the allocation, so the data is uploaded straight to its final place. */
+
+static size_t unified_memory_chunk_size()
 {
-#if 0
-  CUDAContextScope scope(this);
-
-  if (_name == NULL) {
-    printf("WARNING: CUDADevice::check_managed_memory: name is NULL!\n");
-    return false;
-  }
-
-  if (strlen(_name) == 0) {
-    printf("WARNING: CUDADevice::check_managed_memory: name is empty!\n");
-    return false;
-  }
-
-  std::string name(_name);
-
-  if (name.find("texture_info") != std::string::npos) {
-    return false;
-  }
-
-  if (name.find("integrator_") != std::string::npos) {
-    return false;
-  }
-
-  if (name.find("queued_paths") != std::string::npos) {
-    return false;
-  }
-
-  if (name.find("work_tiles") != std::string::npos) {
-    return false;
-  }
-
-  if (name.find("kernel_params") != std::string::npos) {
-      return false;
-  }  
-
-  //if (name.find("client_buffer_passes") != std::string::npos) {
-  //  return false;
-  //}
-
-  //if (name.find("FILL_MEMORY") != std::string::npos) {
-  //  return false;
-  //}
-
-//#if 1 //def WITH_CLIENT_UNIMEM
-
-  // TODO: check if this is needed
-  //if (name.find("RenderBuffers") != std::string::npos) {
-  //  return true;
-  //}
-
-  const char *env_names_out = getenv("CLIENT_NOT_IN_UNIMEM");
-  if (env_names_out != NULL && !strcmp(env_names_out, "none"))
-    return true;
-
-  if (env_names_out != NULL && !strcmp(env_names_out, "all"))
-    return false;
-
-  if (env_names_out != NULL && strlen(env_names_out) > 0) {
-    std::string names(env_names_out);
-    if (names.find(name) != std::string::npos) {
-      return false;
-    }
-
-    if (name.find(names) != std::string::npos) {
-      return false;
-    }
-
-    if (names.find("tex_image") != std::string::npos) {
-      if (name.find("tex_image") != std::string::npos) {
-        return false;
+  static const size_t chunk_size = []() {
+    size_t mb = 2;
+    if (const char *env = getenv("CYCLES_ANARI_UM_CHUNK_MB")) {
+      const long value = atol(env);
+      if (value > 0) {
+        mb = size_t(value);
       }
     }
+    return mb * 1024 * 1024;
+  }();
+  return chunk_size;
+}
 
-    return true;
+/* Chunk counter of the round-robin placement, shared by all allocations of the process. */
+static std::atomic<size_t> unified_memory_next_chunk{0};
+
+bool CUDADevice::set_unified_memory_island(const vector<Device *> &island)
+{
+  unified_memory_island.clear();
+
+  vector<CUdevice> island_devices;
+  for (Device *device : island) {
+    if (device->info.type != DEVICE_CUDA && device->info.type != DEVICE_OPTIX) {
+      return false;
+    }
+    const CUDADevice *cuda_device = static_cast<const CUDADevice *>(device);
+    int concurrent_managed_access = 0;
+    cuda_assert(cuDeviceGetAttribute(&concurrent_managed_access,
+                                     CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS,
+                                     cuda_device->cuDevice));
+    if (!concurrent_managed_access) {
+      LOG_WARNING << "Unified memory: " << device->info.description
+                  << " has no concurrent managed access, not distributing scene memory";
+      return false;
+    }
+    island_devices.push_back(cuda_device->cuDevice);
   }
 
-  const char *env_names_in = getenv("CLIENT_IN_UNIMEM");
-  if (env_names_in != NULL && !strcmp(env_names_in, "none"))
-    return false;
-
-  if (env_names_in != NULL && !strcmp(env_names_in, "all"))
-    return true;
-
-  if (env_names_in != NULL && strlen(env_names_in) > 0) {
-    std::string names(env_names_in);
-    if (names.find(name) != std::string::npos) {
-      return true;
-    }
-
-    if (name.find(names) != std::string::npos) {
-      return true;
-    }
-
-    if (names.find("tex_image") != std::string::npos) {
-      if (name.find("tex_image") != std::string::npos) {
-        return true;
-      }
-    }
-
+  if (island_devices.size() < 2) {
     return false;
   }
 
-  printf("INFO: CUDADevice::check_managed_memory: In UNIMEM: %s\n", _name);
-
+  unified_memory_island = std::move(island_devices);
+  LOG_INFO << "Unified memory: " << info.description << " (CUDA device " << cuDevId
+           << ") distributes scene memory over " << unified_memory_island.size()
+           << " GPUs in chunks of " << string_human_readable_size(unified_memory_chunk_size());
   return true;
-#else
-  return false;
-#endif  
 }
 
-/////////////////////////////////////
-//#define UNITEST1_ROUND_ROBIN
-//#define UNITEST1_ROUND_ROBIN2
-
-#define UNITEST1_COUNTINOUS
-
-#ifndef _WIN32
-#   define _MEMADVISE
-#endif
-
-#define GPU_CHUNK_SIZE get_chunk_size()
-
-size_t CUDADevice::get_chunk_size()
+bool CUDADevice::alloc_device_managed_memory(void *&device_pointer, const size_t size)
 {
-    if (gpu_chunk_size == 0) {
-        const char* GPU_CHUNK_SIZE_MB = getenv("GPU_CHUNK_SIZE_MB");
-        if (GPU_CHUNK_SIZE_MB != NULL) {
-            gpu_chunk_size = atol(GPU_CHUNK_SIZE_MB) * 1024L * 1024L;
-            printf("GPU_CHUNK_SIZE_MB: %lld\n", gpu_chunk_size);
-        }
-        else {
-            gpu_chunk_size = 2L * 1024L * 1024L;
-        }
-    }
-    return gpu_chunk_size;
-}
-
-bool CUDADevice::check_writable_managed_memory(const char* _name)
-{
-    if (!strcmp(_name, "RenderBuffers")) {
-        return true;
-    }
-
-    if (!strcmp(_name, "pixels")) {
-        return true;
-    }
-
-    if (!strcmp(_name, "pixels1")) {
-        return true;
-    }
-
-    if (!strcmp(_name, "pixels2")) {
-        return true;
-    }
-
-    if (!strcmp(_name, "pixels3")) {
-        return true;
-    }
-
+  if (unified_memory_island.size() < 2 || size == 0) {
     return false;
-}
-
-void CUDADevice::set_managed_memory_flag(CUdeviceptr device_pointer, size_t size, const char* name)
-{
-#ifdef UNITEST1_ROUND_ROBIN2
-    gpu_set_unimem_flag_round_robin_dev = 0;
-#endif
-
-    //CCL_GPUContextScope scope(0);
-    CUDAContextScope scope(this);
-
-    //CCL_GPUDevice::Mem* cmem = &scope.get().device_mem_map[map_id];
-
-    //LOG_FUNCTION_NAME(cmem->mem.name.c_str(), cmem->uni_mem ? 1.f : 0.f)
-
-        //if (cmem->uni_mem) 
-        //{
-            //int devices_size = ccl::gpu_devices.size();
-
-
-
-    int devices_size = 0;
-    cuda_assert(cuDeviceGetCount(&devices_size));
-
-    //DEVICE_PTR device_pointer = cmem->mem.device_pointer;
-    //size_t size = cmem->mem.device_size;
-
-    for (int id = 0; id < devices_size; id++) {
-#ifdef _MEMADVISE
-        //gpu_assert2(gpuMemAdvise((char*)device_pointer, size, gpuMemAdviseSetAccessedBy, id));
-        cuda_assert(cuMemAdvise((CUdeviceptr)device_pointer, size, CU_MEM_ADVISE_SET_ACCESSED_BY, id));
-#endif
-    }
-
-    // no flag
-    if (check_writable_managed_memory(name))
-        return;
-
-#ifdef WITH_CLIENT_GPU_CPU_STAT2v2
-#  ifdef _MEMADVISE
-    gpu_assert(gpuMemAdvise(
-        (char*)device_pointer, size, gpuMemAdviseSetPreferredLocation, GPU_DEVICE_CPU));
-#  endif
-    return;
-#endif
-
-#ifdef GPU_UTIL_PRINTF
-    printf(
-        "set_unimem_flag: gpuMemAdviseSetAccessedBy: %s: "
-        "gpu_set_unimem_flag_round_robin_dev:%d\n",
-        cmem->mem.name.c_str(),
-        gpu_set_unimem_flag_round_robin_dev);
-#endif
-    // std::string name_(cmem->mem.name);
-    // if(name_.find("RenderBuffers") != std::string::npos)
-    //   return;
-
-    // initialize random seed
-#if defined(UNITEST1_RANDOM)
-    srand(time(NULL));
-#endif
-
-    size_t advise_size_step = devices_size;
-    size_t csize = size / devices_size;
-
-    // continuos distribution
-#if defined(UNITEST1_COUNTINOUS)
-    csize = size / devices_size;
-    advise_size_step = devices_size;
-#endif
-
-    // chunks: round robin / random
-#if defined(UNITEST1_ROUND_ROBIN) || defined(UNITEST1_RANDOM) || defined(UNITEST1_CPU) || \
-    defined(UNITEST1_CREDITS_FILE)
-    csize = GPU_CHUNK_SIZE;
-    advise_size_step = (size_t)std::ceil((double)size / (double)csize);
-    if (advise_size_step < 1)
-        advise_size_step = 1;
-
-#endif
-
-    // int gpu_set_unimem_flag_round_robin_dev = 0; move to global
-
-#ifdef UNITEST3_PENALTY
-    gpu_set_unimem_flag_round_robin_dev = 1;  // skip first
-#endif
-
-    // file
-#if defined(UNITEST1_CREDITS_FILE)
-    g_total_size += size;
-
-    const char* crfp = std::getenv("CREDITS_READ_FROM_PATH");
-    std::vector<int> prefered_devices;
-    // FILE *file = NULL;
-    if (crfp != NULL) {
-        printf("CREDITS_READ_FROM_PATH: %s\n", crfp);
-        char credit_filename[1024];
-
-        // sprintf(credit_filename, "%s/%s_%lld_%lld", cwtp, data_name.c_str(), GPU_CHUNK_SIZE,
-        // adv_size_step);
-        sprintf(credit_filename,
-            "%s/%s_%lld_%lld",
-            crfp,
-            cmem->name.c_str(),
-            GPU_CHUNK_SIZE,
-            advise_size_step);
-        FILE* file = fopen(credit_filename, "rb");
-        if (file != NULL) {
-            prefered_devices.resize(advise_size_step);
-            fread(&prefered_devices[0], sizeof(int), advise_size_step, file);
-            fclose(file);
-        }
-    }
-    else {
-        printf("CREDITS_READ_FROM_PATH: File could not find for %s\n", cmem->name.c_str());
-    }
-#endif
-
-    //#pragma omp parallel for
-    for (int i = 0; i < advise_size_step; i++) {
-
-        size_t advise_offset = i * csize;
-        size_t advise_size = (i == advise_size_step - 1) ? size - (i * csize) : csize;
-
-        if (advise_size == 0)
-            continue;
-
-        // file
-#if defined(UNITEST1_CREDITS_FILE)
-        {
-            int prefered_device = GPU_DEVICE_CPU;
-            if (prefered_devices.size() > 0) {
-                // fread(&prefered_device, sizeof(int), 1, file);
-                prefered_device = prefered_devices[i];
-            }
-#  ifdef _MEMADVISE
-            // gpuMemoryAdvise advise_flag = gpuMemAdviseSetPreferredLocation;
-            if (prefered_device == 16) {
-                g_read_mostly += advise_size;
-                // advise_flag = gpuMemAdviseSetReadMostly;
-                // prefered_device = 0;
-                CCL_GPUContextScope scope(0);
-                gpu_assert(gpuMemAdvise(
-                    (char*)device_pointer + advise_offset, advise_size, gpuMemAdviseSetReadMostly, 0));
-
-#    if 0              
-                for (int id = 0; id < devices_size; id++) {
-                    CCL_GPUContextScope scope(id);
-                    gpuStream_t stream_memcpy = ccl::gpu_devices[id].stream[STREAM_PATH1_MEMCPY];
-                    gpu_assert(gpuMemPrefetchAsync((char*)device_pointer + advise_offset, advise_size, id, stream_memcpy));
-                }
-#    endif
-            }
-            else if (prefered_device >= 0 && prefered_device < devices_size) {
-                g_pref_loc += advise_size;
-                CCL_GPUContextScope scope(prefered_device);
-                gpu_assert(gpuMemAdvise((char*)device_pointer + advise_offset,
-                    advise_size,
-                    gpuMemAdviseSetPreferredLocation,
-                    prefered_device));
-#    if 0
-                gpuStream_t stream_memcpy = ccl::gpu_devices[prefered_device].stream[STREAM_PATH1_MEMCPY];
-                gpu_assert(gpuMemPrefetchAsync((char*)device_pointer + advise_offset,
-                    advise_size,
-                    prefered_device,
-                    stream_memcpy));
-#    endif
-            }
-            else if (prefered_device == GPU_DEVICE_CPU) {
-                g_pref_loc_cpu += advise_size;
-                gpu_assert(gpuMemAdvise((char*)device_pointer + advise_offset,
-                    advise_size,
-                    gpuMemAdviseSetPreferredLocation,
-                    prefered_device));
-
-#    if 0
-                gpuStream_t stream_memcpy = ccl::gpu_devices[prefered_device].stream[STREAM_PATH1_MEMCPY];
-                gpu_assert(gpuMemPrefetchAsync((char*)device_pointer + advise_offset,
-                    advise_size,
-                    prefered_device,
-                    stream_memcpy));
-#    endif
-            }
-            else {
-                printf("WARNING: prefered_device >= devices_size\n");
-            }
-#  endif
-        }
-#endif
-
-        // random
-#if defined(UNITEST1_RANDOM) || defined(UNITEST1_CPU)
-        int prefered_device = rand() % devices_size;
-
-#  ifdef UNITEST3_PENALTY
-        prefered_device = (rand() % (devices_size - 1)) + 1;  // skip first
-#  endif
-
-#  ifdef UNITEST3_PENALTYv2
-        prefered_device = 0;
-#  endif
-
-#  ifdef UNITEST1_CPU
-        prefered_device = GPU_DEVICE_CPU;
-#  endif
-
-#  ifdef _MEMADVISE
-        CCL_GPUContextScope scope(prefered_device);
-        gpu_assert2(gpuMemAdvise((char*)device_pointer + advise_offset,
-            advise_size,
-            gpuMemAdviseSetPreferredLocation,
-            prefered_device));
-#  endif
-#  if 0 //def _MEMADVISE
-        if (prefered_device != GPU_DEVICE_CPU) {
-            gpuStream_t stream_memcpy =
-                ccl::gpu_devices[prefered_device].stream[STREAM_PATH1_MEMCPY];
-            gpu_assert2(gpuMemPrefetchAsync(
-                (char*)device_pointer + advise_offset, advise_size, prefered_device, stream_memcpy));
-        }
-#  endif
-#endif
-
-        // round robin
-#if defined(UNITEST1_ROUND_ROBIN) || defined(UNITEST1_COUNTINOUS)
-        int prefered_device = gpu_set_unimem_flag_round_robin_dev;
-
-        CUmem_advise advise_flag = CU_MEM_ADVISE_SET_PREFERRED_LOCATION;
-
-#  ifdef UNITEST1_ROUND_ROBIN
-
-#  endif
-
-#  ifdef UNITEST3_PENALTYv2
-        prefered_device = 0;
-#  endif
-
-#  ifdef _MEMADVISE
-        //CUDAContextScope scope(prefered_device);
-        cuda_assert(cuMemAdvise((CUdeviceptr)((char*)device_pointer + advise_offset), advise_size, advise_flag, prefered_device));
-#  endif
-
-#  if 0 //def _MEMADVISE
-        gpuStream_t stream_memcpy = ccl::cuda_devices[prefered_device].stream[STREAM_PATH1_MEMCPY];
-        gpu_assert2(gpuMemPrefetchAsync(
-            (char*)device_pointer + advise_offset, advise_size, prefered_device, stream_memcpy));
-#  endif
-#endif
-
-        gpu_set_unimem_flag_round_robin_dev++;
-        if (gpu_set_unimem_flag_round_robin_dev > devices_size - 1) {
-            gpu_set_unimem_flag_round_robin_dev = 0;
-
-#ifdef UNITEST3_PENALTY
-            gpu_set_unimem_flag_round_robin_dev = 1;  // skip first
-#endif
-        }
-    }
-
-#if defined(UNITEST1_CREDITS_FILE)
-    printf("g_total_size: %lld, g_read_mostly: %lld, g_pref_loc: %lld, g_pref_loc_cpu: %lld\n",
-        g_total_size,
-        g_read_mostly,
-        g_pref_loc,
-        g_pref_loc_cpu);
-#endif
-    //}
-}
-
-bool CUDADevice::alloc_device_managed_memory(void *&device_pointer, const size_t size, device_memory& mem)
-{
-  CUDAContextScope scope(this);
-
-  if (main_device != nullptr) {
-      if (main_device != this) {
-
-          auto it = main_device->managed_memory_map.find(mem.global_name());
-          if (it == main_device->managed_memory_map.end()) {
-              printf("ERROR: CUDADevice::alloc_device_managed_memory: %s not found in map for dev: %d\n", mem.global_name(), info.num);
-          }
-
-          device_pointer = (void*)main_device->managed_memory_map[mem.global_name()]->device_pointer;
-          return true;
-      }
-      else {
-          main_device->managed_memory_map[mem.global_name()] = &mem;
-      }
   }
 
-  CUresult mem_alloc_result = cuMemAllocManaged((CUdeviceptr *)&device_pointer, size, CU_MEM_ATTACH_GLOBAL);
-  set_managed_memory_flag((CUdeviceptr)&device_pointer, size, mem.global_name());
+  CUDAContextScope scope(this);
 
-  return mem_alloc_result == CUDA_SUCCESS;  
+  CUdeviceptr ptr = 0;
+  if (cuMemAllocManaged(&ptr, size, CU_MEM_ATTACH_GLOBAL) != CUDA_SUCCESS) {
+    return false;
+  }
+
+  /* All GPUs of the island map the whole range: remote chunks are read over the link. */
+  for (const CUdevice device : unified_memory_island) {
+    cuda_assert(cuMemAdvise(ptr, size, CU_MEM_ADVISE_SET_ACCESSED_BY, device));
+  }
+
+  /* Chunks placed round-robin on the GPUs of the island, then moved there. */
+  const size_t chunk_size = unified_memory_chunk_size();
+  const size_t num_chunks = divide_up(size, chunk_size);
+  const size_t num_devices = unified_memory_island.size();
+  const size_t first_chunk = unified_memory_next_chunk.fetch_add(num_chunks);
+
+  for (size_t i = 0; i < num_chunks; i++) {
+    const CUdevice device = unified_memory_island[(first_chunk + i) % num_devices];
+    const size_t offset = i * chunk_size;
+    const size_t chunk = min(chunk_size, size - offset);
+    cuda_assert(cuMemAdvise(ptr + offset, chunk, CU_MEM_ADVISE_SET_PREFERRED_LOCATION, device));
+    cuda_assert(cuMemPrefetchAsync(ptr + offset, chunk, device, nullptr));
+  }
+  cuda_assert(cuCtxSynchronize());
+
+  device_pointer = (void *)ptr;
+  return true;
 }
 
 bool CUDADevice::alloc_device(void *&device_pointer, const size_t size)

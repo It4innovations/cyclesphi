@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0 */
 
 #include "integrator/path_trace_work_gpu.h"
+#include "integrator/rafi_exchange.h"
 
 #include "device/device.h"
 
@@ -14,6 +15,10 @@
 
 #include "util/log.h"
 #include "util/string.h"
+#include "util/time.h"
+
+#include <cstdio>
+#include <cstring>
 
 #include "kernel/device/gpu/block_sizes.h"
 #include "kernel/types.h"
@@ -98,11 +103,53 @@ PathTraceWorkGPU::PathTraceWorkGPU(Device *device,
       work_tiles_(device, "work_tiles", MEM_READ_WRITE),
       display_rgba_half_(device, "display buffer half", MEM_READ_WRITE),
       display_rgba_byte_(device, "display buffer byte", MEM_READ_WRITE),
+      rafi_slots_{device, device},
+      rafi_best_(device, "rafi_best"),
       max_num_paths_(0),
       min_num_active_main_paths_(0),
       max_active_main_path_index_(0)
 {
   memset(&integrator_state_gpu_, 0, sizeof(integrator_state_gpu_));
+}
+
+PathTraceWorkGPU::~PathTraceWorkGPU()
+{
+  if (rafi_registered_) {
+    RafiExchange *exchange = RafiExchange::get();
+    fprintf(stderr,
+            "rafi: rank %d: %s: %zu closest and %zu shadow rays through the exchange, %.2f s "
+            "waiting for it\n",
+            exchange->rank(),
+            device_->info.description.c_str(),
+            rafi_num_closest_,
+            rafi_num_shadow_,
+            rafi_exchange_time_);
+    exchange->unregister_device(device_);
+  }
+}
+
+PathTraceWorkGPU::RafiSlot::RafiSlot(Device *device)
+    : rays(device, "rafi_rays"),
+      results(device, "rafi_results"),
+      head(device, "rafi_head"),
+      next(device, "rafi_next")
+{
+}
+
+/* CYCLES_RAFI_ASYNC=0: the render thread waits for every exchange right away (as before the
+ * overlap), for comparisons. */
+static bool rafi_async()
+{
+  static const bool async = []() {
+    const char *value = getenv("CYCLES_RAFI_ASYNC");
+    return !(value && value[0] == '0');
+  }();
+  return async;
+}
+
+bool PathTraceWorkGPU::use_rafi() const
+{
+  return RafiExchange::active();
 }
 
 void PathTraceWorkGPU::alloc_integrator_soa()
@@ -179,7 +226,9 @@ void PathTraceWorkGPU::alloc_integrator_soa()
     string name_str = string_printf( \
         "%sintegrator_state_" #name "_%d", shadow ? "shadow_" : "", array_index); \
     auto array = make_unique<device_only_memory<type>>(device_, name_str.c_str()); \
-    array->alloc_to_device(max_num_paths_); \
+    /* cyclesphi rafi: room for the incoming shadow rays of other ranks (proxy states). */ \
+    const bool rafi_proxy = shadow && use_rafi() && strcmp(#parent_struct, "shadow_isect") == 0; \
+    array->alloc_to_device(rafi_proxy ? 2 * size_t(max_num_paths_) : size_t(max_num_paths_)); \
     memcpy(&integrator_state_gpu_.parent_struct[array_index].name, \
            &array->device_pointer, \
            sizeof(array->device_pointer)); \
@@ -200,6 +249,10 @@ void PathTraceWorkGPU::alloc_integrator_soa()
 #include "kernel/integrator/state_template.h"
   shadow = true;
 #include "kernel/integrator/shadow_state_template.h"
+
+  if (use_rafi()) {
+    device_->rafi_set_proxy_states(max_num_paths_, max_num_paths_);
+  }
 
 #undef KERNEL_STRUCT_BEGIN
 #undef KERNEL_STRUCT_BEGIN_PACKED
@@ -311,6 +364,11 @@ void PathTraceWorkGPU::alloc_work_memory()
   alloc_integrator_queue();
   alloc_integrator_sorting();
   alloc_integrator_path_split();
+
+  /* cyclesphi rafi: register with the exchange right away, the other ranks wait for it. */
+  if (use_rafi()) {
+    rafi_alloc();
+  }
 }
 
 void PathTraceWorkGPU::init_execution()
@@ -404,6 +462,13 @@ void PathTraceWorkGPU::render_samples(RenderStatistics &statistics,
     ++num_iterations;
   }
 
+  /* cyclesphi rafi: a cancelled render can leave requests in the exchange, which writes into the
+   * buffers of their slots. */
+  if (use_rafi()) {
+    rafi_finish(0, true);
+    rafi_finish(1, true);
+  }
+
   if (num_iterations) {
     statistics.occupancy = float(num_busy_accum) / num_iterations / max_num_paths_;
   }
@@ -426,9 +491,27 @@ DeviceKernel PathTraceWorkGPU::get_most_queued_kernel() const
     if (i == DEVICE_KERNEL_INTEGRATOR_SHADOW_PATH_MNEE_PENDING) {
       continue;
     }
+    /* cyclesphi rafi: paths whose rays are in the exchange are only waited for when there is
+     * nothing else to do (below). */
+    if (i == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST ||
+        i == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW)
+    {
+      continue;
+    }
     if (queue_counter->num_queued[i] > max_num_queued) {
       kernel = (DeviceKernel)i;
       max_num_queued = queue_counter->num_queued[i];
+    }
+  }
+
+  if (kernel == DEVICE_KERNEL_NUM) {
+    for (const DeviceKernel pending : {DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST,
+                                       DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW})
+    {
+      if (queue_counter->num_queued[pending] > max_num_queued) {
+        kernel = pending;
+        max_num_queued = queue_counter->num_queued[pending];
+      }
     }
   }
 
@@ -471,10 +554,30 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     return false;
   }
 
+  /* cyclesphi rafi: requests whose results are there go on first. */
+  if (use_rafi()) {
+    const bool finished_closest = rafi_finish(0, false);
+    const bool finished_shadow = rafi_finish(1, false);
+    if (finished_closest || finished_shadow) {
+      return true;
+    }
+  }
+
   /* Find kernel to execute, with max number of queued paths. */
   const DeviceKernel kernel = get_most_queued_kernel();
   if (kernel == DEVICE_KERNEL_NUM) {
     return false;
+  }
+
+  /* cyclesphi rafi: nothing else to do than to wait for the exchange. */
+  if (kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST ||
+      kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW)
+  {
+    if (!rafi_finish(kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_CLOSEST ? 0 : 1, true)) {
+      device_->set_error("rafi: paths wait for the exchange without a request");
+      return false;
+    }
+    return true;
   }
 
   /* For kernels that add shadow paths, check if there is enough space available.
@@ -499,6 +602,11 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
         enqueue_path_iteration(DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW);
         return true;
       }
+      /* cyclesphi rafi: the shadow paths in the exchange free their states after it. */
+      if (rafi_slots_[1].pending) {
+        rafi_finish(1, true);
+        return true;
+      }
     }
     else if (kernel_creates_ao_paths(kernel)) {
       /* AO kernel creates two shadow paths, so limit number of states to schedule. */
@@ -514,6 +622,172 @@ bool PathTraceWorkGPU::enqueue_path_iteration()
     queue_->copy_from_device(integrator_next_shadow_path_index_);
   }
 
+  return true;
+}
+
+void PathTraceWorkGPU::rafi_alloc()
+{
+  if (rafi_best_.data_size >= size_t(max_num_paths_)) {
+    return;
+  }
+  RafiExchange *exchange = RafiExchange::get();
+  /* Objects split across the ranks: two proxy object slots per path (ObjectManager). */
+  if (device_scene_->data.integrator.rafi_proxy_base > 0 &&
+      device_scene_->object_rafi_global.size() < 2 * size_t(max_num_paths_))
+  {
+    device_->set_error("rafi: fewer proxy object slots than paths");
+    return;
+  }
+  const size_t num_results = size_t(max(exchange->size() - 1, 1)) * size_t(max_num_paths_);
+  for (int slot = 0; slot < 2; slot++) {
+    RafiSlot &s = rafi_slots_[slot];
+    s.rays.alloc_to_device(max_num_paths_);
+    s.results.alloc_to_device(num_results *
+                              (slot == 0 ? sizeof(RafiClosestResult) : sizeof(RafiShadowResult)));
+    s.head.alloc_to_device(max_num_paths_);
+    s.next.alloc_to_device(num_results);
+  }
+  rafi_best_.alloc_to_device(max_num_paths_);
+
+  /* This device traces the rays of the other ranks from now on. One round of the exchange
+   * carries the closest and the shadow rays of a rank. */
+  exchange->register_device(device_, 2 * max_num_paths_);
+  rafi_registered_ = true;
+}
+
+/* cyclesphi rafi: closest intersection of `work_size` paths, data-parallel. The rays are traced
+ * against the local part of the scene and handed to the exchange, which forwards them through
+ * rafi to the ranks whose part they can hit. The paths wait in the RAFI_PENDING_CLOSEST state
+ * meanwhile, and the render thread goes on with other kernels; rafi_finish() merges the closest
+ * hit of all ranks and runs the rest of the intersection kernel on it. */
+void PathTraceWorkGPU::rafi_intersect_closest(device_ptr d_path_index, const int work_size)
+{
+  if (work_size <= 0) {
+    return;
+  }
+  rafi_alloc();
+  RafiSlot &slot = rafi_slots_[0];
+  if (slot.pending) {
+    rafi_finish(0, true);
+  }
+
+  int size = work_size;
+  device_ptr d_rays = slot.rays.device_pointer;
+  device_ptr d_best = rafi_best_.device_pointer;
+  {
+    const DeviceKernelArguments args(&d_path_index, &d_rays, &d_best, &size);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_LOCAL, size, args);
+  }
+  queue_->synchronize();
+
+  if (!RafiExchange::get()->submit(0,
+                                   false,
+                                   d_rays,
+                                   size,
+                                   slot.results.device_pointer,
+                                   slot.head.device_pointer,
+                                   slot.next.device_pointer))
+  {
+    device_->set_error("rafi: exchange of closest rays failed");
+    return;
+  }
+  slot.size = size;
+  slot.pending = true;
+  rafi_num_closest_ += size;
+  if (!rafi_async()) {
+    rafi_finish(0, true);
+  }
+}
+
+/* cyclesphi rafi: shadow rays of `work_size` shadow paths, data-parallel. A shadow ray is blocked
+ * when any rank finds an opaque hit; transparent hits of all ranks are merged. Rays blocked by
+ * the local part are not forwarded. The shadow paths wait in the RAFI_PENDING_SHADOW state. */
+void PathTraceWorkGPU::rafi_intersect_shadow(device_ptr d_path_index, const int work_size)
+{
+  if (work_size <= 0) {
+    return;
+  }
+  rafi_alloc();
+  RafiSlot &slot = rafi_slots_[1];
+  if (slot.pending) {
+    rafi_finish(1, true);
+  }
+
+  int size = work_size;
+  device_ptr d_rays = slot.rays.device_pointer;
+  device_ptr d_unused = 0;
+  {
+    const DeviceKernelArguments args(&d_path_index, &d_rays, &d_unused, &size);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_LOCAL, size, args);
+  }
+  queue_->synchronize();
+
+  if (!RafiExchange::get()->submit(1,
+                                   true,
+                                   d_rays,
+                                   size,
+                                   slot.results.device_pointer,
+                                   slot.head.device_pointer,
+                                   slot.next.device_pointer))
+  {
+    device_->set_error("rafi: exchange of shadow rays failed");
+    return;
+  }
+  slot.size = size;
+  slot.pending = true;
+  rafi_num_shadow_ += size;
+  if (!rafi_async()) {
+    rafi_finish(1, true);
+  }
+}
+
+bool PathTraceWorkGPU::rafi_finish(const int slot_index, const bool block)
+{
+  RafiSlot &slot = rafi_slots_[slot_index];
+  if (!slot.pending) {
+    return false;
+  }
+  RafiExchange *exchange = RafiExchange::get();
+  int status;
+  if (block) {
+    const double t0 = time_dt();
+    status = exchange->wait(slot_index) ? 1 : -1;
+    rafi_exchange_time_ += time_dt() - t0;
+  }
+  else {
+    status = exchange->poll(slot_index);
+    if (status == 0) {
+      return false;
+    }
+  }
+  slot.pending = false;
+  if (status < 0) {
+    device_->set_error("rafi: exchange of rays failed");
+  }
+
+  int size = slot.size;
+  device_ptr d_rays = slot.rays.device_pointer;
+  device_ptr d_results = slot.results.device_pointer;
+  device_ptr d_head = slot.head.device_pointer;
+  device_ptr d_next = slot.next.device_pointer;
+  if (slot_index == 0) {
+    device_ptr d_best = rafi_best_.device_pointer;
+    device_ptr d_render_buffer = buffers_->buffer.device_pointer;
+    {
+      const DeviceKernelArguments args(&d_rays, &d_results, &d_head, &d_next, &d_best, &size);
+      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_MERGE, size, args);
+    }
+    const DeviceKernelArguments args(&d_rays, &d_render_buffer, &d_best, &size);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_CLOSEST_FINISH, size, args);
+  }
+  else {
+    {
+      const DeviceKernelArguments args(&d_rays, &d_results, &d_head, &d_next, &size);
+      queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_MERGE, size, args);
+    }
+    const DeviceKernelArguments args(&d_rays, &size);
+    queue_->enqueue(DEVICE_KERNEL_INTEGRATOR_RAFI_INTERSECT_SHADOW_FINISH, size, args);
+  }
   return true;
 }
 
@@ -551,6 +825,18 @@ void PathTraceWorkGPU::enqueue_path_iteration(DeviceKernel kernel, const int num
   work_size = min(work_size, num_paths_limit);
 
   DCHECK_LE(work_size, max_num_paths_);
+
+  /* cyclesphi rafi: data-parallel intersection. */
+  if (use_rafi()) {
+    if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST) {
+      rafi_intersect_closest(d_path_index, work_size);
+      return;
+    }
+    if (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW) {
+      rafi_intersect_shadow(d_path_index, work_size);
+      return;
+    }
+  }
 
   switch (kernel) {
     case DEVICE_KERNEL_INTEGRATOR_INIT_FROM_CAMERA: {
@@ -718,6 +1004,11 @@ void PathTraceWorkGPU::compact_main_paths(const int num_active_paths)
 
 void PathTraceWorkGPU::compact_shadow_paths()
 {
+  /* cyclesphi rafi: shadow paths in the exchange must keep their states (their rays refer to
+   * them); compaction is only an optimization, it waits for the next call. */
+  if (rafi_slots_[1].pending) {
+    return;
+  }
   IntegratorQueueCounter *queue_counter = integrator_queue_counter_.data();
   const int num_active_paths =
       queue_counter->num_queued[DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE] +
@@ -818,7 +1109,16 @@ bool PathTraceWorkGPU::enqueue_work_tiles(bool &finished)
    * performance. */
   const DeviceKernel kernel = get_most_queued_kernel();
   if (kernel != DEVICE_KERNEL_NUM && kernel != DEVICE_KERNEL_INTEGRATOR_INTERSECT_CLOSEST) {
+    finished = false;
     return false;
+  }
+
+  /* cyclesphi rafi: new paths go behind the compacted active ones, and compaction moves path
+   * states, which the rays in the exchange refer to: finish them first. */
+  if (rafi_slots_[0].pending) {
+    rafi_finish(0, true);
+    finished = false;
+    return true;
   }
 
   const int num_active_paths = num_active_main_paths_paths();
@@ -1365,7 +1665,8 @@ bool PathTraceWorkGPU::kernel_is_shadow_path(DeviceKernel kernel)
 {
   return (kernel == DEVICE_KERNEL_INTEGRATOR_INTERSECT_SHADOW ||
           kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_SHADOW ||
-          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE);
+          kernel == DEVICE_KERNEL_INTEGRATOR_SHADE_LIGHT_NEE ||
+          kernel == DEVICE_KERNEL_INTEGRATOR_RAFI_PENDING_SHADOW);
 }
 
 int PathTraceWorkGPU::kernel_max_active_main_path_index(DeviceKernel kernel)

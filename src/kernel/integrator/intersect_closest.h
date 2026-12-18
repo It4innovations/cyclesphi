@@ -348,42 +348,73 @@ ccl_device_forceinline void integrator_intersect_next_kernel_after_volume(
   }
 }
 
-ccl_device void integrator_intersect_closest(KernelGlobals kg,
-                                             IntegratorState state,
-                                             ccl_global float *ccl_restrict render_buffer)
+/* Read the ray of the path for the closest intersection: the ray of the state, shortened for
+ * AO bounces, with the last intersection as the primitive to skip. */
+ccl_device_forceinline void integrator_intersect_closest_read_ray(KernelGlobals kg,
+                                                                  ConstIntegratorState state,
+                                                                  ccl_private Ray *ccl_restrict ray)
 {
-  PROFILING_INIT(kg, PROFILING_INTERSECT_CLOSEST);
+  integrator_state_read_ray(state, ray);
+  kernel_assert(ray->tmax != 0.0f);
 
-  /* Read ray from integrator state into local memory. */
-  Ray ray ccl_optional_struct_init;
-  integrator_state_read_ray(state, &ray);
-  kernel_assert(ray.tmax != 0.0f);
-
-  const uint visibility = path_state_ray_visibility(state);
   const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
   const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
 
   /* Trick to use short AO rays to approximate indirect light at the end of the path. */
   if (path_state_ao_bounce(kg, state)) {
-    ray.tmax = kernel_data.integrator.ao_bounces_distance;
+    ray->tmax = kernel_data.integrator.ao_bounces_distance;
 
     if (last_isect_object != OBJECT_NONE) {
       const float object_ao_distance = kernel_data_fetch(objects, last_isect_object).ao_distance;
       if (object_ao_distance != 0.0f) {
-        ray.tmax = object_ao_distance;
+        ray->tmax = object_ao_distance;
       }
     }
   }
+
+  ray->self.object = last_isect_object;
+  ray->self.prim = last_isect_prim;
+  ray->self.light_object = OBJECT_NONE;
+  ray->self.light_prim = PRIM_NONE;
+}
+
+/* cyclesphi rafi: with `precomputed` set, the scene intersection is not traced here but read
+ * from the closest hit that the data-parallel GPUs found together (integrator/rafi.h). */
+template<bool use_precomputed_hit = false>
+ccl_device void integrator_intersect_closest(KernelGlobals kg,
+                                             IntegratorState state,
+                                             ccl_global float *ccl_restrict render_buffer,
+                                             const ccl_global RafiHit *precomputed = nullptr)
+{
+  PROFILING_INIT(kg, PROFILING_INTERSECT_CLOSEST);
+
+  /* Read ray from integrator state into local memory. */
+  Ray ray ccl_optional_struct_init;
+  integrator_intersect_closest_read_ray(kg, state, &ray);
+
+  const uint visibility = path_state_ray_visibility(state);
+  const int last_isect_prim = INTEGRATOR_STATE(state, isect, prim);
+  const int last_isect_object = INTEGRATOR_STATE(state, isect, object);
 
   /* Scene Intersection. */
   Intersection isect ccl_optional_struct_init;
   isect.object = OBJECT_NONE;
   isect.prim = PRIM_NONE;
-  ray.self.object = last_isect_object;
-  ray.self.prim = last_isect_prim;
-  ray.self.light_object = OBJECT_NONE;
-  ray.self.light_prim = PRIM_NONE;
-  bool hit = scene_intersect(kg, &ray, visibility, &isect);
+  bool hit;
+  if constexpr (use_precomputed_hit) {
+    (void)visibility;
+    isect.t = precomputed->t;
+    isect.u = precomputed->u;
+    isect.v = precomputed->v;
+    isect.prim = precomputed->prim;
+    isect.object = precomputed->object;
+    isect.type = precomputed->type;
+    hit = (isect.prim != PRIM_NONE);
+  }
+  else {
+    (void)precomputed;
+    hit = scene_intersect(kg, &ray, visibility, &isect);
+  }
 
   /* TODO: remove this and do it in the various intersection functions instead. */
   if (!hit) {
