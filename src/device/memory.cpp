@@ -66,7 +66,10 @@ static const char *name_from_type(ImageDataType type)
 
 /* Device Memory */
 
-device_memory::device_memory(Device *device, const char *name, MemoryType type)
+device_memory::device_memory(Device *device,
+                             const char *name,
+                             MemoryType type,
+                             const uint32_t flags)
     : data_type(device_type_traits<uchar>::data_type),
       data_elements(device_type_traits<uchar>::num_elements),
       data_size(0),
@@ -79,6 +82,7 @@ device_memory::device_memory(Device *device, const char *name, MemoryType type)
       host_pointer(nullptr),
       shared_pointer(nullptr),
       shared_counter(0),
+      flags(flags),
       name_(name),
       original_device_ptr(0),
       original_device_size(0),
@@ -234,7 +238,8 @@ device_image::device_image(Device *device,
                            const uint image_info_id,
                            ImageDataType image_data_type,
                            InterpolationType interpolation,
-                           ExtensionType extension)
+                           ExtensionType extension_s,
+                           ExtensionType extension_t)
     : device_memory(device, name, MEM_IMAGE_TEXTURE), image_info_id(image_info_id)
 {
   switch (image_data_type) {
@@ -290,7 +295,8 @@ device_image::device_image(Device *device,
 
   info.data_type = image_data_type;
   info.interpolation = interpolation;
-  info.extension = extension;
+  info.extension_s = extension_s;
+  info.extension_t = extension_t;
 }
 
 device_image::~device_image()

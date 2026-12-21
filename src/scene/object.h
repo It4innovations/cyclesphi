@@ -20,6 +20,8 @@
 #include "util/types.h"
 #include "util/vector.h"
 
+#include <atomic>
+
 CCL_NAMESPACE_BEGIN
 
 class Device;
@@ -107,7 +109,7 @@ class Object : public Node {
   bool use_motion() const;
   float motion_time(const int step) const;
   int motion_step(const float time) const;
-  void update_motion();
+  void update_motion(Scene::MotionType need_motion);
 
   /* Maximum number of motion steps supported (due to Embree). */
   static const uint MAX_MOTION_STEPS = 129;
@@ -154,7 +156,8 @@ class Object : public Node {
 /* Object Manager */
 
 class ObjectManager {
-  uint32_t update_flags;
+  /* Parallel sync can set this from multiple threads. */
+  std::atomic<uint32_t> update_flags;
 
  public:
   enum : uint32_t {

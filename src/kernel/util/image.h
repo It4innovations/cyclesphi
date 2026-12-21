@@ -4,16 +4,14 @@
 
 #pragma once
 
-#ifdef __KERNEL_GPU__
-/* Software image sampling inside GPU kernels (WITH_GPU_CPUIMAGE), for devices
- * without texture units. */
+#if defined(__KERNEL_CUDA__) || defined(__KERNEL_HIP__)
+/* cyclesphi: software image sampling inside CUDA and HIP kernels (WITH_GPU_CPUIMAGE), for
+ * devices without texture units. */
 #  include "kernel/globals.h"
 #  undef ccl_always_inline
 #  define ccl_always_inline ccl_device_forceinline
-#else
-#  include "kernel/device/cpu/compat.h"
-#  include "kernel/device/cpu/globals.h"
 #endif
+
 #include "kernel/util/image_2d.h"
 
 #include "util/defines.h"
@@ -22,9 +20,11 @@
 
 CCL_NAMESPACE_BEGIN
 
+#ifndef __KERNEL_GPU__
 /* Make template functions private so symbols don't conflict between kernels with different
  * instruction sets. */
 namespace {
+#endif
 
 #define SET_CUBIC_SPLINE_WEIGHTS(u, t) \
   { \
@@ -34,13 +34,6 @@ namespace {
     u[3] = (1.0f / 6.0f) * t * t * t; \
   } \
   (void)0
-
-ccl_device_inline float frac(const float x, int *ix)
-{
-  int i = float_to_int(x) - ((x < 0.0f) ? 1 : 0);
-  *ix = i;
-  return x - (float)i;
-}
 
 template<typename TexT, typename OutT = float4> struct ImageInterpolator {
 
@@ -99,20 +92,27 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
   /* Read 2D Texture Data
    * Does not check if data request is in bounds. */
   static ccl_always_inline OutT
-  read(const TexT *data, const int x, int y, const int width, const int /*height*/)
+  read(const ccl_global TexT *data, const int x, int y, const int width, const int /*height*/)
   {
-    return read(data[y * width + x]);
+    return read(data[int64_t(y) * width + x]);
   }
 
   /* Read 2D Texture Data Clip
    * Returns transparent black if data request is out of bounds. */
   static ccl_always_inline OutT
-  read_clip(const TexT *data, const int x, int y, const int width, const int height)
+  read_clip(const ccl_global TexT *data, const int x, int y, const int width, const int height)
   {
     if (x < 0 || x >= width || y < 0 || y >= height) {
       return zero();
     }
-    return read(data[y * width + x]);
+    return read(data[int64_t(y) * width + x]);
+  }
+
+  static ccl_always_inline float frac(const float x, ccl_private int *ix)
+  {
+    int i = float_to_int(x) - ((x < 0.0f) ? 1 : 0);
+    *ix = i;
+    return x - (float)i;
   }
 
   static ccl_always_inline int wrap_periodic(int x, const int width)
@@ -138,44 +138,111 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
     return m;
   }
 
+  /* Wrap a single sample index, returns false if the sample is in the clip region. */
+  static ccl_always_inline bool wrap_closest(const uint extension, int &x, const int width)
+  {
+    switch (extension) {
+      case EXTENSION_REPEAT:
+        x = wrap_periodic(x, width);
+        return true;
+      case EXTENSION_CLIP:
+        return (x >= 0 && x < width);
+      case EXTENSION_EXTEND:
+        x = wrap_clamp(x, width);
+        return true;
+      case EXTENSION_MIRROR:
+        x = wrap_mirror(x, width);
+        return true;
+      default:
+        kernel_assert(0);
+        return false;
+    }
+  }
+
+  /* Clip indices are not wrapped, out of bounds reads are handled by read_clip. */
+  static ccl_always_inline bool wrap_linear(const uint extension, int &x, int &nx, const int width)
+  {
+    switch (extension) {
+      case EXTENSION_REPEAT:
+        x = wrap_periodic(x, width);
+        nx = wrap_periodic(x + 1, width);
+        return true;
+      case EXTENSION_CLIP:
+        /* No linear samples are inside the clip region. */
+        nx = x + 1;
+        return !(x < -1 || x >= width);
+      case EXTENSION_EXTEND:
+        nx = wrap_clamp(x + 1, width);
+        x = wrap_clamp(x, width);
+        return true;
+      case EXTENSION_MIRROR:
+        nx = wrap_mirror(x + 1, width);
+        x = wrap_mirror(x, width);
+        return true;
+      default:
+        kernel_assert(0);
+        return false;
+    }
+  }
+
+  static ccl_always_inline bool wrap_cubic(
+      const uint extension, int &x, int &px, int &nx, int &nnx, const int width)
+  {
+    switch (extension) {
+      case EXTENSION_REPEAT:
+        x = wrap_periodic(x, width);
+        px = wrap_periodic(x - 1, width);
+        nx = wrap_periodic(x + 1, width);
+        nnx = wrap_periodic(x + 2, width);
+        return true;
+      case EXTENSION_CLIP:
+        /* No cubic samples are inside the clip region. */
+        px = x - 1;
+        nx = x + 1;
+        nnx = x + 2;
+        return !(x < -2 || x > width);
+      case EXTENSION_EXTEND:
+        px = wrap_clamp(x - 1, width);
+        nx = wrap_clamp(x + 1, width);
+        nnx = wrap_clamp(x + 2, width);
+        x = wrap_clamp(x, width);
+        return true;
+      case EXTENSION_MIRROR:
+        px = wrap_mirror(x - 1, width);
+        nx = wrap_mirror(x + 1, width);
+        nnx = wrap_mirror(x + 2, width);
+        x = wrap_mirror(x, width);
+        return true;
+      default:
+        kernel_assert(0);
+        return false;
+    }
+  }
+
   /* ********  2D interpolation ******** */
 
-  static ccl_always_inline OutT interp_closest(const KernelImageInfo &info, const float x, float y)
+  static ccl_always_inline OutT interp_closest(const ccl_global KernelImageInfo &info,
+                                               const float x,
+                                               float y)
   {
     const int width = info.width;
     const int height = info.height;
     int ix, iy;
     frac(x, &ix);
     frac(y, &iy);
-    switch (info.extension) {
-      case EXTENSION_REPEAT:
-        ix = wrap_periodic(ix, width);
-        iy = wrap_periodic(iy, height);
-        break;
-      case EXTENSION_CLIP:
-        /* No samples are inside the clip region. */
-        if (ix < 0 || ix >= width || iy < 0 || iy >= height) {
-          return zero();
-        }
-        break;
-      case EXTENSION_EXTEND:
-        ix = wrap_clamp(ix, width);
-        iy = wrap_clamp(iy, height);
-        break;
-      case EXTENSION_MIRROR:
-        ix = wrap_mirror(ix, width);
-        iy = wrap_mirror(iy, height);
-        break;
-      default:
-        kernel_assert(0);
-        return zero();
+
+    if (!wrap_closest(info.extension_s, ix, width) || !wrap_closest(info.extension_t, iy, height))
+    {
+      return zero();
     }
 
-    const TexT *data = (const TexT *)info.data;
+    const ccl_global TexT *data = (const ccl_global TexT *)info.data;
     return read(data, ix, iy, width, height);
   }
 
-  static ccl_always_inline OutT interp_linear(const KernelImageInfo &info, const float x, float y)
+  static ccl_always_inline OutT interp_linear(const ccl_global KernelImageInfo &info,
+                                              const float x,
+                                              float y)
   {
     const int width = info.width;
     const int height = info.height;
@@ -185,42 +252,19 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
     int nix, niy;
     const float tx = frac(x - 0.5f, &ix);
     const float ty = frac(y - 0.5f, &iy);
-    const TexT *data = (const TexT *)info.data;
+    const ccl_global TexT *data = (const ccl_global TexT *)info.data;
 
-    switch (info.extension) {
-      case EXTENSION_REPEAT:
-        ix = wrap_periodic(ix, width);
-        nix = wrap_periodic(ix + 1, width);
+    if (!wrap_linear(info.extension_s, ix, nix, width) ||
+        !wrap_linear(info.extension_t, iy, niy, height))
+    {
+      return zero();
+    }
 
-        iy = wrap_periodic(iy, height);
-        niy = wrap_periodic(iy + 1, height);
-        break;
-      case EXTENSION_CLIP:
-        /* No linear samples are inside the clip region. */
-        if (ix < -1 || ix >= width || iy < -1 || iy >= height) {
-          return zero();
-        }
-        nix = ix + 1;
-        niy = iy + 1;
-        return (1.0f - ty) * (1.0f - tx) * read_clip(data, ix, iy, width, height) +
-               (1.0f - ty) * tx * read_clip(data, nix, iy, width, height) +
-               ty * (1.0f - tx) * read_clip(data, ix, niy, width, height) +
-               ty * tx * read_clip(data, nix, niy, width, height);
-      case EXTENSION_EXTEND:
-        nix = wrap_clamp(ix + 1, width);
-        ix = wrap_clamp(ix, width);
-        niy = wrap_clamp(iy + 1, height);
-        iy = wrap_clamp(iy, height);
-        break;
-      case EXTENSION_MIRROR:
-        nix = wrap_mirror(ix + 1, width);
-        ix = wrap_mirror(ix, width);
-        niy = wrap_mirror(iy + 1, height);
-        iy = wrap_mirror(iy, height);
-        break;
-      default:
-        kernel_assert(0);
-        return zero();
+    if (info.extension_s == EXTENSION_CLIP || info.extension_t == EXTENSION_CLIP) {
+      return (1.0f - ty) * (1.0f - tx) * read_clip(data, ix, iy, width, height) +
+             (1.0f - ty) * tx * read_clip(data, nix, iy, width, height) +
+             ty * (1.0f - tx) * read_clip(data, ix, niy, width, height) +
+             ty * tx * read_clip(data, nix, niy, width, height);
     }
 
     return (1.0f - ty) * (1.0f - tx) * read(data, ix, iy, width, height) +
@@ -229,7 +273,9 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
            ty * tx * read(data, nix, niy, width, height);
   }
 
-  static ccl_always_inline OutT interp_cubic(const KernelImageInfo &info, const float x, float y)
+  static ccl_always_inline OutT interp_cubic(const ccl_global KernelImageInfo &info,
+                                             const float x,
+                                             float y)
   {
     const int width = info.width;
     const int height = info.height;
@@ -243,60 +289,13 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
     int nix, niy;
     int nnix, nniy;
 
-    switch (info.extension) {
-      case EXTENSION_REPEAT:
-        ix = wrap_periodic(ix, width);
-        pix = wrap_periodic(ix - 1, width);
-        nix = wrap_periodic(ix + 1, width);
-        nnix = wrap_periodic(ix + 2, width);
-
-        iy = wrap_periodic(iy, height);
-        piy = wrap_periodic(iy - 1, height);
-        niy = wrap_periodic(iy + 1, height);
-        nniy = wrap_periodic(iy + 2, height);
-        break;
-      case EXTENSION_CLIP:
-        /* No cubic samples are inside the clip region. */
-        if (ix < -2 || ix > width || iy < -2 || iy > height) {
-          return zero();
-        }
-
-        pix = ix - 1;
-        nix = ix + 1;
-        nnix = ix + 2;
-
-        piy = iy - 1;
-        niy = iy + 1;
-        nniy = iy + 2;
-        break;
-      case EXTENSION_EXTEND:
-        pix = wrap_clamp(ix - 1, width);
-        nix = wrap_clamp(ix + 1, width);
-        nnix = wrap_clamp(ix + 2, width);
-        ix = wrap_clamp(ix, width);
-
-        piy = wrap_clamp(iy - 1, height);
-        niy = wrap_clamp(iy + 1, height);
-        nniy = wrap_clamp(iy + 2, height);
-        iy = wrap_clamp(iy, height);
-        break;
-      case EXTENSION_MIRROR:
-        pix = wrap_mirror(ix - 1, width);
-        nix = wrap_mirror(ix + 1, width);
-        nnix = wrap_mirror(ix + 2, width);
-        ix = wrap_mirror(ix, width);
-
-        piy = wrap_mirror(iy - 1, height);
-        niy = wrap_mirror(iy + 1, height);
-        nniy = wrap_mirror(iy + 2, height);
-        iy = wrap_mirror(iy, height);
-        break;
-      default:
-        kernel_assert(0);
-        return zero();
+    if (!wrap_cubic(info.extension_s, ix, pix, nix, nnix, width) ||
+        !wrap_cubic(info.extension_t, iy, piy, niy, nniy, height))
+    {
+      return zero();
     }
 
-    const TexT *data = (const TexT *)info.data;
+    const ccl_global TexT *data = (const ccl_global TexT *)info.data;
     const int xc[4] = {pix, ix, nix, nnix};
     const int yc[4] = {piy, iy, niy, nniy};
     float u[4], v[4];
@@ -318,7 +317,9 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
 #undef DATA
   }
 
-  static ccl_always_inline OutT interp(const KernelImageInfo &info, const float x, float y)
+  static ccl_always_inline OutT interp(const ccl_global KernelImageInfo &info,
+                                       const float x,
+                                       float y)
   {
     switch (info.interpolation) {
       case INTERPOLATION_CLOSEST:
@@ -334,12 +335,13 @@ template<typename TexT, typename OutT = float4> struct ImageInterpolator {
 #undef SET_CUBIC_SPLINE_WEIGHTS
 
 ccl_device float4 kernel_image_interp(KernelGlobals kg,
-                                      ShaderData *sd,
+                                      ccl_private ShaderData *sd,
                                       const int image_texture_id,
-                                      dual2 uv)
+                                      dual2 uv,
+                                      const float4 missing_rgba)
 {
   if (image_texture_id == KERNEL_IMAGE_NONE) {
-    return IMAGE_MISSING_RGBA;
+    return missing_rgba;
   }
   const ccl_global KernelImageTexture &tex = kernel_data_fetch(image_textures, image_texture_id);
   const ccl_global KernelImageInfo *info;
@@ -348,7 +350,9 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
 
   if (tex.tile_descriptor_offset != UINT_MAX) {
     /* Wrapping. */
-    if (!kernel_image_tile_wrap(ExtensionType(tex.extension), uv.val)) {
+    if (!kernel_image_tile_wrap(
+            ExtensionType(tex.extension_s), ExtensionType(tex.extension_t), uv.val))
+    {
       return zero_float4();
     }
 
@@ -357,7 +361,7 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
         kg, sd, tex, image_texture_id, uv, xy);
 
     if (!kernel_tile_descriptor_loaded(tile_descriptor)) {
-      return (tile_descriptor == KERNEL_TILE_LOAD_FAILED) ? IMAGE_MISSING_RGBA : tex.average_color;
+      return (tile_descriptor == KERNEL_TILE_LOAD_FAILED) ? missing_rgba : tex.average_color;
     }
 
     info = &kernel_data_fetch(image_info, kernel_tile_descriptor_image_info_id(tile_descriptor));
@@ -365,7 +369,7 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
   else {
     /* Full image sampling. */
     if (tex.image_info_id == KERNEL_IMAGE_NONE) {
-      return IMAGE_MISSING_RGBA;
+      return missing_rgba;
     }
 
     /* Convert to pixel space. */
@@ -404,23 +408,26 @@ ccl_device float4 kernel_image_interp(KernelGlobals kg,
       return ImageInterpolator<float4>::interp(*info, xy.x, xy.y);
     default:
       kernel_assert(0);
-      return IMAGE_MISSING_RGBA;
+      return missing_rgba;
   }
 }
 
 ccl_device_forceinline float4 kernel_image_interp_with_udim(KernelGlobals kg,
-                                                            ShaderData *sd,
+                                                            ccl_private ShaderData *sd,
                                                             const int udim_id,
-                                                            dual2 uv)
+                                                            dual2 uv,
+                                                            const float4 missing_rgba)
 {
   const int image_texture_id = kernel_image_udim_map(kg, udim_id, uv.val);
   if (image_texture_id == KERNEL_IMAGE_NONE) {
-    return IMAGE_MISSING_RGBA;
+    return missing_rgba;
   }
 
-  return kernel_image_interp(kg, sd, image_texture_id, uv);
+  return kernel_image_interp(kg, sd, image_texture_id, uv, missing_rgba);
 }
 
+#ifndef __KERNEL_GPU__
 } /* Namespace. */
+#endif
 
 CCL_NAMESPACE_END

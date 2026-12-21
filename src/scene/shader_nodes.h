@@ -134,6 +134,8 @@ class ImageTextureNode : public ImageSlotTextureNode {
   NODE_SOCKET_API(float, projection_blend)
   NODE_SOCKET_API(bool, animated)
   NODE_SOCKET_API(float3, vector)
+  NODE_SOCKET_API(float3, missing)
+  NODE_SOCKET_API(float, missing_alpha)
   NODE_SOCKET_API_ARRAY(array<int>, tiles)
 
  protected:
@@ -173,6 +175,8 @@ class EnvironmentTextureNode : public ImageSlotTextureNode {
   NODE_SOCKET_API(InterpolationType, interpolation)
   NODE_SOCKET_API(bool, animated)
   NODE_SOCKET_API(float3, vector)
+  NODE_SOCKET_API(float3, missing)
+  NODE_SOCKET_API(float, missing_alpha)
 };
 
 class SkyTextureNode : public TextureNode {
@@ -295,9 +299,9 @@ class VoronoiTextureNode : public TextureNode {
  public:
   SHADER_NODE_CLASS(VoronoiTextureNode)
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
-    int result = ShaderNode::get_feature();
+    uint64_t result = ShaderNode::get_feature();
     if (dimensions == 4) {
       result |= KERNEL_FEATURE_NODE_VORONOI_EXTRA;
     }
@@ -504,7 +508,7 @@ class BsdfBaseNode : public ShaderNode {
     return false;
   }
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return ShaderNode::get_feature() | KERNEL_FEATURE_NODE_BSDF;
   }
@@ -541,6 +545,86 @@ class DiffuseBsdfNode : public BsdfNode {
   NODE_SOCKET_API(float, roughness)
 };
 
+class OpenPBRBsdfNode : public BsdfBaseNode {
+ public:
+  SHADER_NODE_CLASS(OpenPBRBsdfNode)
+  bool is_linear_operation() override
+  {
+    return true;
+  }
+  /* Base Component */
+  NODE_SOCKET_API(float, base_weight)
+  NODE_SOCKET_API(float3, base_color)
+  NODE_SOCKET_API(float, base_metalness)
+  NODE_SOCKET_API(float, base_diffuse_roughness)
+  /* Specular Component */
+  NODE_SOCKET_API(float, specular_weight)
+  NODE_SOCKET_API(float3, specular_color)
+  NODE_SOCKET_API(float, specular_roughness)
+  NODE_SOCKET_API(float, specular_roughness_anisotropy)
+  NODE_SOCKET_API(float, specular_ior)
+  /* Transmission Component */
+  NODE_SOCKET_API(float, transmission_weight)
+  NODE_SOCKET_API(float3, transmission_color)
+  NODE_SOCKET_API(float, transmission_depth)
+  NODE_SOCKET_API(float3, transmission_scatter)
+  NODE_SOCKET_API(float, transmission_scatter_anisotropy)
+  NODE_SOCKET_API(float, transmission_dispersion_scale)
+  NODE_SOCKET_API(float, transmission_dispersion_abbe_number)
+  /* Subsurface Component */
+  NODE_SOCKET_API(float, subsurface_weight)
+  NODE_SOCKET_API(float3, subsurface_color)
+  NODE_SOCKET_API(float, subsurface_radius)
+  NODE_SOCKET_API(float3, subsurface_radius_scale)
+  NODE_SOCKET_API(float, subsurface_scatter_anisotropy)
+  /* Coat Component */
+  NODE_SOCKET_API(float, coat_weight)
+  NODE_SOCKET_API(float3, coat_color)
+  NODE_SOCKET_API(float, coat_roughness)
+  NODE_SOCKET_API(float, coat_roughness_anisotropy)
+  NODE_SOCKET_API(float, coat_ior)
+  NODE_SOCKET_API(float, coat_darkening)
+  /* Fuzz Component */
+  NODE_SOCKET_API(float, fuzz_weight)
+  NODE_SOCKET_API(float3, fuzz_color)
+  NODE_SOCKET_API(float, fuzz_roughness)
+  /* Emission Component */
+  NODE_SOCKET_API(float, emission_luminance)
+  NODE_SOCKET_API(float3, emission_color)
+  /* Thin-film Component */
+  NODE_SOCKET_API(float, thin_film_weight)
+  NODE_SOCKET_API(float, thin_film_thickness)
+  NODE_SOCKET_API(float, thin_film_ior)
+  /* Geometry Component */
+  NODE_SOCKET_API(float, geometry_opacity)
+  NODE_SOCKET_API(int, geometry_thin_walled)
+  NODE_SOCKET_API(float3, geometry_normal)
+  NODE_SOCKET_API(float3, geometry_tangent)
+  NODE_SOCKET_API(float3, geometry_coat_normal)
+  NODE_SOCKET_API(float3, geometry_coat_tangent)
+
+  NODE_SOCKET_API(float, surface_mix_weight)
+
+ public:
+  void attributes(Shader *shader, AttributeRequestSet *attributes) override;
+  bool has_surface_transparent() override;
+  bool has_surface_emission() override;
+  bool has_surface_bssrdf() override;
+  bool has_dispersion() override;
+  void simplify_settings(Scene *scene) override;
+  void expand(ShaderGraph *graph) override;
+  bool has_bump() override;
+  bool has_bssrdf_bump() override;
+  bool has_implicit_volume() override;
+
+ protected:
+  /* Checks whether the given weight input is potentially non-zero. */
+  bool is_possibly_nonzero(const char *name);
+  /* Checks whether the mode is surely thin-walled. */
+  bool is_thin_wall();
+  bool subsurface_has_positive_weight();
+};
+
 /* Disney principled BRDF */
 class PrincipledBsdfNode : public BsdfBaseNode {
  public:
@@ -573,6 +657,8 @@ class PrincipledBsdfNode : public BsdfBaseNode {
   NODE_SOCKET_API(float, anisotropic_rotation)
   NODE_SOCKET_API(float3, tangent)
   NODE_SOCKET_API(float, transmission_weight)
+  NODE_SOCKET_API(float, transmission_dispersion_scale)
+  NODE_SOCKET_API(float, transmission_dispersion_abbe_number)
   NODE_SOCKET_API(float, sheen_weight)
   NODE_SOCKET_API(float, sheen_roughness)
   NODE_SOCKET_API(float3, sheen_tint)
@@ -595,6 +681,7 @@ class PrincipledBsdfNode : public BsdfBaseNode {
   }
   bool has_surface_transparent() override;
   bool has_surface_emission() override;
+  bool has_dispersion() override;
 
  protected:
   /* Checks whether the given weight input is potentially non-zero. */
@@ -628,7 +715,7 @@ class RayPortalBsdfNode : public BsdfNode {
     return true;
   }
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return BsdfNode::get_feature() | KERNEL_FEATURE_NODE_PORTAL;
   }
@@ -707,16 +794,28 @@ class GlassBsdfNode : public BsdfNode {
  public:
   SHADER_NODE_CLASS(GlassBsdfNode)
 
+  void simplify_settings(Scene *scene) override;
   ClosureType get_closure_type() override
   {
     return distribution;
   }
 
+  NODE_SOCKET_API(float3, tangent)
   NODE_SOCKET_API(float, roughness)
+  NODE_SOCKET_API(float, anisotropy)
+  NODE_SOCKET_API(float, rotation)
   NODE_SOCKET_API(float, IOR)
   NODE_SOCKET_API(float, thin_film_thickness)
   NODE_SOCKET_API(float, thin_film_ior)
   NODE_SOCKET_API(ClosureType, distribution)
+
+  void attributes(Shader *shader, AttributeRequestSet *attributes) override;
+  bool has_attribute_dependency() override
+  {
+    return true;
+  }
+
+  bool is_isotropic();
 };
 
 class RefractionBsdfNode : public BsdfNode {
@@ -781,7 +880,7 @@ class EmissionNode : public ShaderNode {
     return true;
   }
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return ShaderNode::get_feature() | KERNEL_FEATURE_NODE_EMISSION;
   }
@@ -803,7 +902,7 @@ class BackgroundNode : public ShaderNode {
     return true;
   }
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return ShaderNode::get_feature() | KERNEL_FEATURE_NODE_EMISSION;
   }
@@ -837,7 +936,7 @@ class AmbientOcclusionNode : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_RAYTRACE;
   }
@@ -864,7 +963,7 @@ class VolumeNode : public ShaderNode {
                ShaderInput *density,
                ShaderInput *param1 = nullptr,
                ShaderInput *param2 = nullptr);
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return ShaderNode::get_feature() | KERNEL_FEATURE_NODE_VOLUME;
   }
@@ -989,9 +1088,9 @@ class PrincipledHairBsdfNode : public BsdfBaseNode {
   /* Selected scattering model (chiang/huang). */
   NODE_SOCKET_API(NodePrincipledHairModel, model)
 
-  uint get_feature() override
+  uint64_t get_feature() override
   {
-    return ccl::BsdfBaseNode::get_feature() | KERNEL_FEATURE_NODE_PRINCIPLED_HAIR;
+    return BsdfBaseNode::get_feature() | KERNEL_FEATURE_NODE_PRINCIPLED_HAIR;
   }
 
   bool has_surface_transparent() override;
@@ -1154,7 +1253,7 @@ class VertexColorNode : public ShaderNode {
   {
     return true;
   }
-  ShaderNodeType shader_node_type() const override;
+  void expand(ShaderGraph *graph) override;
 
   NODE_SOCKET_API(ustring, layer_name)
 };
@@ -1229,7 +1328,8 @@ class InvertNode : public ShaderNode {
 
   bool is_linear_operation() override
   {
-    return true;
+    /* Product of Fac and Color when both vary. */
+    return input("Fac")->link == nullptr || input("Color")->link == nullptr;
   }
 };
 
@@ -1302,7 +1402,7 @@ class CombineColorNode : public ShaderNode {
   void constant_fold(const ConstantFolder &folder) override;
   bool is_linear_operation() override
   {
-    return true;
+    return color_type == NODE_COMBSEP_COLOR_RGB;
   }
 
   NODE_SOCKET_API(NodeCombSepColorType, color_type)
@@ -1354,7 +1454,7 @@ class SeparateColorNode : public ShaderNode {
   void constant_fold(const ConstantFolder &folder) override;
   bool is_linear_operation() override
   {
-    return true;
+    return color_type == NODE_COMBSEP_COLOR_RGB;
   }
 
   NODE_SOCKET_API(NodeCombSepColorType, color_type)
@@ -1375,6 +1475,19 @@ class SeparateXYZNode : public ShaderNode {
   }
 
   NODE_SOCKET_API(float3, vector)
+};
+
+class GetVectorComponentNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(GetVectorComponentNode)
+  void constant_fold(const ConstantFolder &folder) override;
+  ShaderNodeType shader_node_type() const override
+  {
+    return NODE_GET_VECTOR_COMPONENT;
+  }
+
+  NODE_SOCKET_API(float3, vector)
+  NODE_SOCKET_API(int, index)
 };
 
 class HSVNode : public ShaderNode {
@@ -1402,9 +1515,9 @@ class AttributeNode : public ShaderNode {
   }
   ShaderNodeType shader_node_type() const override;
 
-  static void add_named_attribute_request(AttributeRequestSet *attributes, ustring attribute);
-
   NODE_SOCKET_API(ustring, attribute)
+  NODE_SOCKET_API(float3, missing)
+  NODE_SOCKET_API(float, missing_alpha)
 
   bool stochastic_sample = true;
 };
@@ -1525,6 +1638,27 @@ class MathNode : public ShaderNode {
   NODE_SOCKET_API(bool, use_clamp)
 };
 
+class BooleanMathNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(BooleanMathNode)
+  void constant_fold(const ConstantFolder &folder) override;
+
+  NODE_SOCKET_API(int, boolean1)
+  NODE_SOCKET_API(int, boolean2)
+  NODE_SOCKET_API(NodeBooleanMathType, math_type)
+};
+
+class IntegerMathNode : public ShaderNode {
+ public:
+  SHADER_NODE_CLASS(IntegerMathNode)
+  void constant_fold(const ConstantFolder &folder) override;
+
+  NODE_SOCKET_API(int, value1)
+  NODE_SOCKET_API(int, value2)
+  NODE_SOCKET_API(int, value3)
+  NODE_SOCKET_API(NodeIntegerMathType, math_type)
+};
+
 class NormalNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(NormalNode)
@@ -1595,7 +1729,7 @@ class BumpNode : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_BUMP;
   }
@@ -1725,7 +1859,7 @@ class OSLNode final : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return ShaderNode::get_feature() | KERNEL_FEATURE_NODE_RAYTRACE;
   }
@@ -1800,7 +1934,7 @@ class BevelNode : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_RAYTRACE;
   }
@@ -1814,7 +1948,7 @@ class DisplacementNode : public ShaderNode {
  public:
   SHADER_NODE_CLASS(DisplacementNode)
   void constant_fold(const ConstantFolder &folder) override;
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_BUMP;
   }
@@ -1835,7 +1969,7 @@ class VectorDisplacementNode : public ShaderNode {
     return true;
   }
   void constant_fold(const ConstantFolder &folder) override;
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_BUMP;
   }
@@ -1866,7 +2000,7 @@ class RaycastNode : public ShaderNode {
   {
     return true;
   }
-  uint get_feature() override
+  uint64_t get_feature() override
   {
     return KERNEL_FEATURE_NODE_RAYTRACE;
   }

@@ -718,8 +718,10 @@ static void xml_read_image_params(XMLReadState &state,
     str_to_enum(attr_interpolation.value(), params.interpolation);
 
   const xml_attribute attr_extension = node_attribute.attribute("extension");
-  if (attr_extension)
-    str_to_enum(attr_extension.value(), params.extension);
+  if (attr_extension) {
+    str_to_enum(attr_extension.value(), params.extension_s);
+    params.extension_t = params.extension_s;
+  }
 }
 
 /* Mesh */

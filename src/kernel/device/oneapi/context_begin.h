@@ -2,18 +2,17 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
-//#include "kernel/util/nanovdb.h"
 #if defined(WITH_NANOVDB)
-//#  include "kernel/util/nanovdb.h"
+#  include "kernel/util/nanovdb.h"
 #  include <nanovdb/NanoVDB.h>
 #endif
 
 /* clang-format off */
-struct ONEAPIKernelContext : public KernelGlobalsGPU {
+struct ONEAPIKernelContext : public KernelParamsOneAPI {
   public:
-#  if defined(WITH_GPU_CPUIMAGE)
-#    include "kernel/device/cpu/image.h"
-#  else
+#ifndef WITH_CYCLES_ONEAPI_SOFTWARE_TEXTURING
 #    include "kernel/device/gpu/image.h"
-#  endif
+#else
+#    include "kernel/util/image.h"
+#endif
   /* clang-format on */

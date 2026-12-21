@@ -11,6 +11,7 @@
 #include "util/image_metadata.h"
 #include "util/progress.h"
 #include "util/string.h"
+#include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
 
@@ -35,7 +36,8 @@ class OIIOImageLoader : public ImageLoader {
                         int64_t x_stride,
                         int64_t y_stride,
                         int64_t padding,
-                        ExtensionType extension,
+                        ExtensionType extension_s,
+                        ExtensionType extension_t,
                         uint8_t *pixels) override;
 
   string name() const override;

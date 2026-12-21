@@ -16,12 +16,13 @@ CCL_NAMESPACE_BEGIN
 
 /* Color to use when images are not found. */
 #define IMAGE_MISSING_RGBA make_float4(1, 0, 1, 1)
+#define IMAGE_MISSING_RGB make_float3(1, 0, 1)
 
 #define KERNEL_IMAGE_NONE INT_MAX
 
 /* Interpolation types for images. */
 enum InterpolationType {
-  INTERPOLATION_NONE = ~0,
+  INTERPOLATION_NONE = 255,
   INTERPOLATION_LINEAR = 0,
   INTERPOLATION_CLOSEST = 1,
   INTERPOLATION_CUBIC = 2,
@@ -85,6 +86,47 @@ ccl_device_inline bool is_nanovdb_type(int type)
   return (type >= IMAGE_DATA_TYPE_NANOVDB_FLOAT && type <= IMAGE_DATA_TYPE_CUB_FLOAT);
 }
 
+ccl_device_inline int image_data_type_channels(const ImageDataType type)
+{
+  switch (type) {
+    case IMAGE_DATA_TYPE_FLOAT4:
+    case IMAGE_DATA_TYPE_BYTE4:
+    case IMAGE_DATA_TYPE_HALF4:
+    case IMAGE_DATA_TYPE_USHORT4:
+    case IMAGE_DATA_TYPE_NANOVDB_FLOAT4:
+    case IMAGE_DATA_TYPE_NANOVDB_DERIVATES_VEC4:
+      return 4;
+    case IMAGE_DATA_TYPE_NANOVDB_FLOAT3:
+    case IMAGE_DATA_TYPE_RAW3D_FLOAT3:
+      return 3;
+    case IMAGE_DATA_TYPE_FLOAT:
+    case IMAGE_DATA_TYPE_BYTE:
+    case IMAGE_DATA_TYPE_HALF:
+    case IMAGE_DATA_TYPE_USHORT:
+    case IMAGE_DATA_TYPE_NANOVDB_FLOAT:
+    case IMAGE_DATA_TYPE_NANOVDB_FPN:
+    case IMAGE_DATA_TYPE_NANOVDB_FP16:
+    case IMAGE_DATA_TYPE_NANOVDB_MULTIRES_FLOAT:
+    case IMAGE_DATA_TYPE_NANOVDB_DERIVATES:
+    case IMAGE_DATA_TYPE_RAW3D_FLOAT:
+    case IMAGE_DATA_TYPE_ZFP_FLOAT:
+    case IMAGE_DATA_TYPE_CUB_FLOAT:
+      return 1;
+    case IMAGE_DATA_TYPE_NANOVDB_EMPTY:
+      return 0;
+    case IMAGE_DATA_NUM_TYPES:
+      break;
+  }
+  return 4;
+}
+
+ccl_device_forceinline int image_dimension_at_mip_level(int size, int miplevel)
+{
+  /* Shift to divide by power 2^miplevel. For the case where the other dimension
+   * is large, clamp so this dimension stays at 1 while the other keeps halving. */
+  return max(1, size >> miplevel);
+}
+
 /* Alpha types
  * How to treat alpha in images. */
 enum ImageAlphaType {
@@ -103,7 +145,7 @@ enum ImageFormatType {
   IMAGE_FORMAT_EQUIANGULAR,
 };
 
-/* Extension types for image.
+/* Extension types for images.
  *
  * Defines how the image is extrapolated past its original bounds. */
 enum ExtensionType {
@@ -124,10 +166,12 @@ struct KernelImageInfo {
   /* Pointer, offset or image/texture object depending on device. */
   uint64_t data = 0;
   /* Data Type */
-  uint data_type = IMAGE_DATA_NUM_TYPES;
-  /* Interpolation and extension type. */
-  uint interpolation = INTERPOLATION_NONE;
-  uint extension = EXTENSION_REPEAT;
+  uint8_t data_type = IMAGE_DATA_NUM_TYPES;
+  /* Interpolation and extension type, `extension_s` is for the horizontal axis
+   * and `extension_t` for the vertical axis. */
+  uint8_t interpolation = INTERPOLATION_NONE;
+  uint8_t extension_s = EXTENSION_REPEAT;
+  uint8_t extension_t = EXTENSION_REPEAT;
   /* Dimensions. */
   uint width = 0;
   uint height = 0;
@@ -143,13 +187,13 @@ struct KernelImageUDIM {
 
 /* Tile descriptor load status. Values lower than these mean the tile has been
  * successfully loaded, and the value encodes where the tile is stored.
- * - LOAD_NONE: Tile has never been accessed and is not in memory.
- * - LOAD_REQUEST: Kernel requests this tile to be loaded.
+ * - LOAD_NONE: Tile is not in memory.
  * - LOAD_FAILED: Tile loading failed, will not try again.
+ * - LOAD_IN_PROGRESS: A host thread is loading this tile.
  */
 #define KERNEL_TILE_LOAD_NONE 0xFFFFFFFFU
-#define KERNEL_TILE_LOAD_REQUEST (KERNEL_TILE_LOAD_NONE - 1)
-#define KERNEL_TILE_LOAD_FAILED (KERNEL_TILE_LOAD_NONE - 2)
+#define KERNEL_TILE_LOAD_FAILED (KERNEL_TILE_LOAD_NONE - 1)
+#define KERNEL_TILE_LOAD_IN_PROGRESS (KERNEL_TILE_LOAD_NONE - 2)
 
 /* Tile access state, written by the kernel and read back by the host.
  * - NONE: Tile has not been accessed since the last clear.
@@ -183,11 +227,15 @@ struct KernelImageTexture {
   /* Image dimensions */
   int width = 0;
   int height = 0;
-  /* Interpolation and extension type. */
-  uint interpolation = INTERPOLATION_NONE;
-  uint extension = EXTENSION_REPEAT;
+  /* Interpolation and extension type, `extension_s` is for the horizontal axis
+   * and `extension_t` for the vertical axis. */
+  uint8_t interpolation = INTERPOLATION_NONE;
+  uint8_t extension_s = EXTENSION_REPEAT;
+  uint8_t extension_t = EXTENSION_REPEAT;
   /* Transform for 3D textures. */
-  uint use_transform_3d = false;
+  uint8_t use_transform_3d = false;
+  /* Number of channels, also available when only some tiles are loaded. */
+  uint8_t channels = 0;
   Transform transform_3d = transform_zero();
   /* Fallback or fixed color. */
   float4 average_color = zero_float4();
@@ -215,7 +263,7 @@ ccl_device_inline uint kernel_tile_descriptor_offset(const KernelTileDescriptor 
 
 ccl_device_inline bool kernel_tile_descriptor_loaded(const KernelTileDescriptor tile)
 {
-  return tile < KERNEL_TILE_LOAD_FAILED;
+  return tile < KERNEL_TILE_LOAD_IN_PROGRESS;
 }
 
 #ifndef __KERNEL_GPU__

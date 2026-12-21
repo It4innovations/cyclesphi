@@ -398,8 +398,12 @@ ccl_device void integrator_intersect_closest(KernelGlobals kg,
 
   /* Scene Intersection. */
   Intersection isect ccl_optional_struct_init;
+  isect.t = ray.tmax;
+  isect.u = 0.0f;
+  isect.v = 0.0f;
   isect.object = OBJECT_NONE;
   isect.prim = PRIM_NONE;
+  isect.type = PRIMITIVE_NONE;
   bool hit;
   if constexpr (use_precomputed_hit) {
     (void)visibility;

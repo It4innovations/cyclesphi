@@ -20,20 +20,28 @@
 #include <pxr/imaging/hd/materialSchema.h>
 #include <pxr/imaging/hd/sceneDelegate.h>
 
+#include <algorithm>
+
 HDCYCLES_NAMESPACE_OPEN_SCOPE
 
 /* Normalize a material network node name to a full SdfPath. The schema may
- * provide either a full path or a bare identifier. */
+ * provide a full path, a bare identifier, or a path relative to the material
+ * for a node inside a node graph. */
 static SdfPath MaterialNodeNameToSdfPath(const TfToken &nodeName)
 {
   const std::string &s = nodeName.GetString();
-  if (s.empty()) {
+  if (!SdfPath::IsValidPathString(s)) {
     return SdfPath::EmptyPath();
   }
-  if (s[0] == '/' && SdfPath::IsValidPathString(s)) {
-    return SdfPath(s);
-  }
-  return SdfPath::AbsoluteRootPath().AppendChild(nodeName);
+  return SdfPath(s).MakeAbsolutePath(SdfPath::AbsoluteRootPath());
+}
+
+/* USD property names cannot contain '.', so replace '.' with '_'. */
+std::string SanitizeName(const std::string &name)
+{
+  std::string sanitized = name;
+  std::replace(sanitized.begin(), sanitized.end(), '.', '_');
+  return sanitized;
 }
 
 // clang-format off
@@ -213,6 +221,17 @@ TfStaticData<UsdToCycles> sUsdToCyles;
 
 }  // namespace
 
+/* Find a node output by name, ignoring case as is done for inputs. */
+static ShaderOutput *FindOutput(ShaderNode *node, const std::string &name)
+{
+  for (ShaderOutput *out : node->outputs) {
+    if (string_iequals(out->socket_type.name.string(), name)) {
+      return out;
+    }
+  }
+  return nullptr;
+}
+
 static void AddInstanceIdAOV(ShaderGraph *graph)
 {
   /* Instance AOV is provided for every network, to make picking work. */
@@ -319,7 +338,10 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
     /* Find the input to write the parameter value to. */
     const SocketType *input = nullptr;
     for (const SocketType &socket : nodeDesc.node->type->inputs) {
-      if (string_iequals(socket.name.string(), inputName) || socket.ui_name == inputName) {
+      std::string sanitizedName = SanitizeName(socket.name.string());
+      if (string_iequals(socket.name.string(), inputName) ||
+          string_iequals(sanitizedName, inputName) || socket.ui_name == inputName)
+      {
         input = &socket;
         break;
       }
@@ -398,10 +420,27 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
     }
 
     if (!input) {
-      TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
-              nodePath.GetText(),
-              dstSocketName.GetText(),
-              dstSocketName.GetText());
+      if (inputMapping) {
+        if (inputMapping->hasParameterMapping(dstSocketName)) {
+          TF_WARN("USD input '%s' on node '%s' maps to unavailable Cycles input '%s' on '%s'",
+                  dstSocketName.GetText(),
+                  nodePath.GetText(),
+                  inputName.c_str(),
+                  nodeDesc.node->name.c_str());
+        }
+        else {
+          TF_WARN("Unsupported USD input '%s' on node '%s' ('%s'); connection ignored",
+                  dstSocketName.GetText(),
+                  nodePath.GetText(),
+                  nodeDesc.node->name.c_str());
+        }
+      }
+      else {
+        TF_WARN("Ignoring connection on '%s.%s', input '%s' was not found",
+                nodePath.GetText(),
+                dstSocketName.GetText(),
+                inputName.c_str());
+      }
       continue;
     }
 
@@ -439,13 +478,7 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
                                        outputMapping->parameterName(upstreamOutputName, input) :
                                        upstreamOutputName.GetString();
 
-    ShaderOutput *output = nullptr;
-    for (ShaderOutput *out : srcNodeIt->second.node->outputs) {
-      if (string_iequals(out->socket_type.name.string(), outputName)) {
-        output = out;
-        break;
-      }
-    }
+    ShaderOutput *const output = FindOutput(srcNodeIt->second.node, outputName);
 
     if (!output) {
       TF_WARN("Ignoring connection from '%s.%s' to '%s.%s', output '%s' was not found",
@@ -453,7 +486,7 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
               upstreamOutputName.GetText(),
               nodePath.GetText(),
               dstSocketName.GetText(),
-              upstreamOutputName.GetText());
+              outputName.c_str());
       continue;
     }
 
@@ -571,6 +604,11 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
     else if (terminalName == HdMaterialTerminalTokens->displacement ||
              terminalName == CyclesMaterialTokens->cyclesDisplacement)
     {
+      if (nodeIt->second.mapping) {
+        /* Unsupported mapped USD inputs and connections are reported while
+         * processing the node. */
+        continue;
+      }
       inputName = outputName = "Displacement";
     }
     else if (terminalName == HdMaterialTerminalTokens->volume ||
@@ -588,15 +626,15 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
 
     ShaderInput *const input = inputName ? graph->output()->input(inputName) : nullptr;
     if (!input) {
-      TF_RUNTIME_ERROR("Could not find terminal input '%s.%s'",
+      TF_WARN("Could not find terminal input '%s.%s'",
                        upstreamNodePath.GetText(),
                        inputName ? inputName : "<null>");
       continue;
     }
 
-    ShaderOutput *const output = outputName ? node->output(outputName) : nullptr;
+    ShaderOutput *const output = outputName ? FindOutput(node, outputName) : nullptr;
     if (!output) {
-      TF_RUNTIME_ERROR("Could not find terminal output '%s.%s'",
+      TF_WARN("Could not find terminal output '%s.%s'",
                        upstreamNodePath.GetText(),
                        outputName ? outputName : "<null>");
       continue;
@@ -606,7 +644,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
   }
 
   /* Return no graph if nothing got successfully linked due unsupported nodes,
-   * avoids the surface becoming transparennt then. */
+   * avoids the surface becoming transparent then. */
   bool any_output_linked = false;
   for (ShaderInput *input : graph->output()->inputs) {
     any_output_linked |= input->link != nullptr;
@@ -631,7 +669,7 @@ void HdCyclesMaterial::Finalize(HdRenderParam *renderParam)
   _nodes.clear();
 
   if (!keep_nodes) {
-    lock.scene->delete_node(_shader);
+    static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_shader);
   }
   _shader = nullptr;
 }

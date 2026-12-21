@@ -281,7 +281,7 @@ vector<DeviceInfo> Device::available_devices(const uint mask)
       {
         device_optix_info(cuda_devices(), optix_devices());
         for (DeviceInfo &info : optix_devices()) {
-          info.meets_driver_requirement = meets_nvidia_driver_requirement;
+          info.meets_driver_requirement &= meets_nvidia_driver_requirement;
         }
       }
       else {
@@ -508,7 +508,7 @@ DeviceInfo Device::get_multi_device(const vector<DeviceInfo> &subdevices,
 
     /* Accumulate device info. */
     info.has_nanovdb &= device.has_nanovdb;
-    info.has_mnee_ &= device.has_mnee();
+    info.has_mnee_ &= device.has_mnee_;
     info.has_osl &= device.has_osl;
     info.has_guiding &= device.has_guiding;
     info.has_profiling &= device.has_profiling;
@@ -612,22 +612,53 @@ bool GPUDevice::load_image_info(DeviceQueue *queue)
 {
   /* Note image_info is never host mapped, and load_image_info() should only
    * be called right before kernel enqueue when all memory operations have completed. */
-  if (need_image_info) {
-    /* If the host buffer was grown with host_only_resize() while a kernel was reading the old
-     * device buffer, we now free and reallocate it. */
-    if (image_info.device_size < image_info.memory_size()) {
-      generic_free(image_info);
-    }
-    if (queue) {
-      queue->copy_to_device(image_info);
-    }
-    else {
-      image_info.copy_to_device();
+
+  /* Guard against concurrent #GPUDevice::image_info_update() resizes. */
+  const thread_scoped_lock resize_lock(image_info_resize_mutex);
+
+  {
+    /* Clear the flag before copying and under a lock, multiple GPU host threads
+     * may call this function in parallel. */
+    const thread_scoped_lock lock(image_info_mutex);
+    if (!need_image_info) {
+      return false;
     }
     need_image_info = false;
-    return true;
   }
-  return false;
+
+  /* If the host buffer was grown with host_only_resize() while a kernel was reading the old
+   * device buffer, we now free and reallocate it. */
+  if (image_info.device_size < image_info.memory_size()) {
+    generic_free(image_info);
+  }
+  if (queue) {
+    queue->copy_to_device(image_info);
+  }
+  else {
+    image_info.copy_to_device();
+  }
+  return true;
+}
+
+void GPUDevice::image_info_update(const uint image_info_id, const KernelImageInfo &info)
+{
+  thread_scoped_lock lock(image_info_mutex);
+
+  if (image_info_id >= image_info.size()) {
+    /* Wait for GPUDevice::load_image_info() to finish copying. */
+    lock.unlock();
+    const thread_scoped_lock resize_lock(image_info_resize_mutex);
+    lock.lock();
+
+    if (image_info_id >= image_info.size()) {
+      /* Geometric growth to amortize reallocation cost. */
+      const size_t new_size = max(size_t(image_info_id) + 128, image_info.size() * 2);
+      image_info.host_only_resize(new_size);
+    }
+  }
+
+  image_info[image_info_id] = info;
+  need_image_info = true;
 }
 
 void GPUDevice::init_host_memory(const size_t preferred_texture_headroom,
@@ -702,7 +733,9 @@ void GPUDevice::move_textures_to_host(size_t size, const size_t headroom, const 
 
       /* Can't move this type of memory. Managed memory of a unified memory island is spread
        * over several GPUs and is paged by the CUDA driver itself. */
-      if (!is_texture || cmem->array || cmem->managed || cmem->sparse) {
+      if (!is_texture || cmem->array || cmem->managed || cmem->sparse ||
+          (mem.flags & MEM_FLAG_NO_HOST_FALLBACK))
+      {
         continue;
       }
 
@@ -759,7 +792,7 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
    * an exception for image info. It is small and frequently accessed,
    * so treat it as working memory.
    *
-   * If there is not enough room for working memory, we will try to move
+   * If there is not enough room for other working memory, we will try to move
    * textures to host memory, assuming the performance impact would have
    * been worse for working memory. */
   const bool is_texture = (mem.type == MEM_IMAGE_TEXTURE || mem.type == MEM_GLOBAL) &&
@@ -792,24 +825,29 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
     }
   }
 
-  /* Move textures to host memory if needed. */
-  if (!managed && !sparse && !mem.move_to_host && !is_image && can_map_host) {
-    move_textures_to_host(size, headroom, is_texture);
-  }
+  const bool no_host_fallback = (mem.type == MEM_DEVICE_ONLY) ||
+                                ((mem.flags & MEM_FLAG_NO_HOST_FALLBACK) && !mem.move_to_host);
 
-  size_t total = 0;
-  size_t free = 0;
-  get_device_memory_info(total, free);
+  if (!mem.move_to_host && !managed && !sparse) {
+    /* Move textures to host memory if needed.
+     *
+     * Not for image_info, it's reallocated right before kernel enqueue while
+     * other devices may be using the textures. Without host fallback it may use
+     * the working memory headroom, which is much larger than image_info. */
+    if (!is_image && can_map_host && &mem != &image_info) {
+      move_textures_to_host(size, headroom, is_texture);
+    }
 
-  /* Allocate in device memory. */
-  if (!managed && !sparse &&
-      ((!mem.move_to_host && (size + headroom) < free) || (mem.type == MEM_DEVICE_ONLY)))
-  {
-    mem_alloc_result = alloc_device(device_pointer, size);
+    size_t total = 0;
+    size_t free = 0;
+    get_device_memory_info(total, free);
 
-    if (mem_alloc_result) {
-      device_mem_in_use += size;
-      status = " in device memory";
+    /* Allocate in device memory. */
+    if ((size + headroom) < free || no_host_fallback) {
+      mem_alloc_result = alloc_device(device_pointer, size);
+      if (mem_alloc_result) {
+        status = " in device memory";
+      }
     }
   }
 
@@ -817,7 +855,7 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
 
   void *shared_pointer = nullptr;
 
-  if (!mem_alloc_result && can_map_host && mem.type != MEM_DEVICE_ONLY) {
+  if (!mem_alloc_result && can_map_host && !no_host_fallback) {
     if (mem.shared_pointer) {
       /* Another device already allocated host memory. */
       mem_alloc_result = true;
@@ -839,7 +877,7 @@ GPUDevice::Mem *GPUDevice::generic_alloc(device_memory &mem, const size_t pitch_
   }
 
   if (!mem_alloc_result) {
-    if (mem.type == MEM_DEVICE_ONLY) {
+    if (no_host_fallback) {
       status = " failed, out of device memory";
       set_error("System is out of GPU memory");
     }
@@ -913,21 +951,17 @@ void GPUDevice::generic_free(device_memory &mem)
         mem.host_pointer = mem.host_alloc(size);
         memcpy(mem.host_pointer, mem.shared_pointer, size);
       }
-      shared_free(mem.shared_pointer);
+      shared_free(mem.shared_pointer, mem.device_size);
       mem.shared_pointer = nullptr;
     }
     map_host_used -= mem.device_size;
   }
   else if (device_mem_map[&mem].sparse) {
     device_sparse_memory.free((void *)mem.device_pointer);
-    device_mem_in_use -= device_mem_map[&mem].sparse_mapped;
   }
   else {
     /* Free device memory (managed memory of a unified memory island included). */
     free_device((void *)mem.device_pointer);
-    if (!device_mem_map[&mem].managed) {
-      device_mem_in_use -= mem.device_size;
-    }
   }
 
   stats.mem_free(mem.device_size);
@@ -957,7 +991,6 @@ bool GPUDevice::sparse_map_and_copy(device_memory &mem, Mem &cmem)
   }
   const size_t mapped = device_sparse_memory.mapped_size((void *)mem.device_pointer);
   if (mapped != cmem.sparse_mapped) {
-    device_mem_in_use += mapped - cmem.sparse_mapped;
     cmem.sparse_mapped = mapped;
     LOG_DEBUG << "Buffer " << mem.log_name() << ": "
               << string_human_readable_size(mapped) << " of "

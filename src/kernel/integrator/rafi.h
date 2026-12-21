@@ -128,7 +128,7 @@ ccl_device_inline void rafi_ray_write(KernelGlobals kg,
   rafi_ray->self_light_prim = ray.self.light_prim;
   rafi_ray->self_light_object = ray.self.light_object;
   /* Other ranks know the global objects only. */
-  rafi_ray->self_object = object_rafi_global(kg, ray.self.object);
+  rafi_ray->self_object = object_rafi_global_index(kg, ray.self.object);
   rafi_ray->state = state;
   rafi_ray->max_hits = max_hits;
   rafi_ray->flags = 0;

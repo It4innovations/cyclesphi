@@ -151,7 +151,7 @@ option(WITH_ZFP_LOADER "Enable ZFP loader" OFF)
 option(WITH_SPACE_CONVERTER "Enable SpaceConverter features" OFF)
 
 # NVIDIA CUDA & OptiX
-if(NOT APPLE AND NOT (WIN32 AND CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64"))
+if(NOT APPLE)
   option(WITH_CYCLES_DEVICE_CUDA "Enable Cycles NVIDIA CUDA compute support" ON)
   option(WITH_CYCLES_DEVICE_CUDA_DEBUG "Enable Cycles NVIDIA CUDA debug support" OFF)
   option(WITH_CYCLES_DEVICE_OPTIX "Enable Cycles NVIDIA OptiX support" ON)
@@ -192,10 +192,11 @@ if(NOT APPLE AND NOT (WIN32 AND CMAKE_SYSTEM_PROCESSOR STREQUAL "ARM64"))
   option(WITH_CYCLES_HIP_BINARIES "Build Cycles AMD HIP binaries" OFF)
   # Radeon VII (gfx906) not currently working with HIP SDK, so left out of the list.
   set(CYCLES_HIP_BINARIES_ARCH
-    gfx900 gfx90c gfx902
     gfx1010 gfx1011 gfx1012
     gfx1030 gfx1031 gfx1032 gfx1034 gfx1035 gfx1036
-    gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151
+    gfx1100 gfx1101 gfx1102 gfx1103
+    gfx1150 gfx1151 gfx1152 gfx1153
+    gfx1200 gfx1201
     CACHE STRING "AMD HIP architectures to build binaries for"
   )
   mark_as_advanced(WITH_CYCLES_DEVICE_HIP)
@@ -221,6 +222,11 @@ Enable Ahead-Of-Time compilation for Cycles oneAPI device"
   option(WITH_CYCLES_ONEAPI_HOST_TASK_EXECUTION "\
 Switch target of oneAPI implementation from SYCL devices to Host Task (single thread on CPU). \
 This option is only for debugging purposes."
+    OFF
+  )
+
+  option(WITH_CYCLES_ONEAPI_SOFTWARE_TEXTURING "\
+Sample images in software, for devices without bindless images (Intel Data Center GPU Max)"
     OFF
   )
 

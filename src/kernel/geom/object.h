@@ -372,7 +372,11 @@ ccl_device_inline float object_volume_density(KernelGlobals kg, const int object
     return 1.0f;
   }
 
-  return kernel_data_fetch(objects, object).volume_density;
+  if (kernel_data_fetch(objects, object).primitive_type & PRIMITIVE_TRIANGLE) {
+    return kernel_data_fetch(objects, object).mesh_volume.volume_density;
+  }
+
+  return 1.0f;
 }
 
 /* Pass ID for shader */
@@ -512,7 +516,7 @@ ccl_device_inline void bvh_instance_pop(const ccl_private Ray *ray,
 /* cyclesphi rafi: with the objects split across the ranks, a hit on an object of another rank
  * uses a proxy object slot (kernel/integrator/rafi.h). The global object of `object`, for rays
  * that other ranks trace (their self-intersection test). */
-ccl_device_inline int object_rafi_global(KernelGlobals kg, const int object)
+ccl_device_inline int object_rafi_global_index(KernelGlobals kg, const int object)
 {
   const int base = kernel_data.integrator.rafi_proxy_base;
   if (base > 0 && object != OBJECT_NONE && object >= base) {

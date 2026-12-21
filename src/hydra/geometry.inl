@@ -11,7 +11,10 @@
 #include "scene/geometry.h"
 #include "scene/object.h"
 #include "scene/scene.h"
+#include "scene/volume.h"
 #include "util/hash.h"
+
+#include <type_traits>
 
 #include <pxr/imaging/hd/materialBindingSchema.h>
 #include <pxr/imaging/hd/materialBindingsSchema.h>
@@ -93,6 +96,10 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     if (material && material->GetCyclesShader()) {
       usedShaders[0] = material->GetCyclesShader();
     }
+    else if constexpr (std::is_same_v<CyclesBase, Volume>) {
+      /* Volumes need a shader with a volume closure. */
+      usedShaders[0] = lock.scene->default_volume;
+    }
     else {
       usedShaders[0] = lock.scene->default_surface;
     }
@@ -106,7 +113,9 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
   if (HdChangeTracker::IsPrimIdDirty(*dirtyBits, id)) {
     // This needs to be corrected in the AOV
-    _instances[0]->set_pass_id(Base::GetPrimId() + 1);
+    for (Object *instance : _instances) {
+      instance->set_pass_id(Base::GetPrimId() + 1);
+    }
   }
 
   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
@@ -122,19 +131,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
     auto *const instancer = static_cast<HdCyclesInstancer *>(
         sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId()));
 
-    // Make sure the first object attribute is the instanceId
-    assert(_instances[0]->attributes.size() >= 1 &&
-           _instances[0]->attributes.front().name() == HdAovTokens->instanceId.GetString());
-
     VtMatrix4dArray transforms;
     if (instancer) {
       transforms = instancer->ComputeInstanceTransforms(id);
-      _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(), +0.0f);
     }
     else {
       // Default to a single instance with an identity transform
       transforms.push_back(GfMatrix4d(1.0));
-      _instances[0]->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(), -1.0f);
     }
 
     const size_t oldSize = _instances.size();
@@ -142,7 +145,7 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
 
     // Resize instance list
     for (size_t i = newSize; i < oldSize; ++i) {
-      lock.scene->delete_node(_instances[i]);
+      static_cast<HdCyclesSession *>(renderParam)->DeleteNode(_instances[i]);
     }
     _instances.resize(newSize);
     for (size_t i = oldSize; i < newSize; ++i) {
@@ -150,20 +153,20 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
       InitializeInstance(static_cast<int>(i));
     }
 
-    // Update transforms of all instances
+    // Update transforms and instance IDs of all instances
     for (size_t i = 0; i < transforms.size(); ++i) {
-      const float metersPerUnit =
-          static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
+      Object *const instance = _instances[i];
+      instance->set_tfm(convert_transform(_geomTransform * transforms[i]));
 
-      const Transform tfm = transform_scale(make_float3(metersPerUnit)) *
-                            convert_transform(_geomTransform * transforms[i]);
-      _instances[i]->set_tfm(tfm);
+      // The first object attribute is the instanceId, see InitializeInstance()
+      instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+                                                instancer ? static_cast<float>(i) : -1.0f);
     }
   }
 
   if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id)) {
     for (Object *instance : _instances) {
-      instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_ALL : 0);
+      instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
     }
   }
 
@@ -193,16 +196,16 @@ void HdCyclesGeometry<Base, CyclesBase>::Finalize(HdRenderParam *renderParam)
   const SceneLock lock(renderParam);
   const bool keep_nodes = static_cast<const HdCyclesSession *>(renderParam)->keep_nodes;
 
-  /* Delete the instances before the geometry, since the objects reference the geometry. */
   if (!keep_nodes) {
-    lock.scene->delete_nodes(set<Object *>(_instances.begin(), _instances.end()));
+    HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
+    for (Object *instance : _instances) {
+      session->DeleteNode(instance);
+    }
+    session->DeleteNode(_geom);
   }
   _instances.clear();
   _instances.shrink_to_fit();
 
-  if (!keep_nodes) {
-    lock.scene->delete_node(_geom);
-  }
   _geom = nullptr;
 }
 
@@ -230,11 +233,22 @@ void HdCyclesGeometry<Base, CyclesBase>::InitializeInstance(int index)
   Object *instance = _instances[index];
   instance->set_geometry(_geom);
 
-  instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(),
-                                    _instances.size() == 1 ? -1.0f : static_cast<float>(index));
+  // Value is set in Sync()
+  instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(), -1.0f);
 
-  instance->set_color(make_float3(0.8f, 0.8f, 0.8f));
+  instance->set_color(make_float3(_displayColor[0], _displayColor[1], _displayColor[2]));
   instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));
+  instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
+  instance->set_pass_id(Base::GetPrimId() + 1);
+}
+
+template<typename Base, typename CyclesBase>
+void HdCyclesGeometry<Base, CyclesBase>::SetDisplayColor(const GfVec3f &color)
+{
+  _displayColor = color;
+  for (Object *instance : _instances) {
+    instance->set_color(make_float3(color[0], color[1], color[2]));
+  }
 }
 
 HDCYCLES_NAMESPACE_CLOSE_SCOPE

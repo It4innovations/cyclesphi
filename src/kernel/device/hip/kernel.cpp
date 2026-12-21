@@ -11,7 +11,7 @@
 #  include "kernel/device/hip/globals.h"
 
 #  if defined(WITH_GPU_CPUIMAGE)
-#    include "kernel/device/cpu/image.h"
+#    include "kernel/util/image.h"
 #  else
 #    include "kernel/device/gpu/image.h"
 #  endif

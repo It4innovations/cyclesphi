@@ -68,6 +68,9 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
   SessionParams params;
   params.threads = 0;
   params.background = false;
+  /* Tiles are written to disk and merged at the end, which this session does not
+   * handle. */
+  params.use_auto_tile = false;
   params.use_resolution_divider = false;
 
   HdRenderSettingsMap::const_iterator it;
@@ -341,9 +344,9 @@ VtDictionary HdCyclesDelegate::GetRenderStats() const
           {"percentDone", VtValue(floor_to_int(fractionDone * 100))},
           {"fractionDone", VtValue(fractionDone)},
           {"loadClockTime", VtValue(totalTime - renderTime)},
-          {"peakMemory", VtValue(stats.mem_peak)},
+          {"peakMemory", VtValue(stats.mem_peak.load())},
           {"totalClockTime", VtValue(totalTime)},
-          {"totalMemory", VtValue(stats.mem_used)},
+          {"totalMemory", VtValue(stats.mem_used.load())},
           {"renderProgressAnnotation", VtValue(status)}};
 }
 
@@ -364,9 +367,7 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
   if (name == HdAovTokens->normal) {
     return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
   }
-  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId ||
-      name == HdAovTokens->elementId)
-  {
+  if (name == HdAovTokens->primId || name == HdAovTokens->instanceId) {
     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
   }
 
@@ -413,6 +414,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
     _renderParam->SetStageMetersPerUnit(
         VtValue::Cast<double>(value).GetWithDefault(_renderParam->GetStageMetersPerUnit()));
   }
+  else if (key == HdCyclesRenderSettingsTokens->stageUpAxis) {
+    _renderParam->SetStageUpAxis(
+      VtValue::Cast<TfToken>(value).GetWithDefault(_renderParam->GetStageUpAxis()));
+  }
   else if (key == HdCyclesRenderSettingsTokens->timeLimit) {
     session->set_time_limit(
         VtValue::Cast<double>(value).GetWithDefault(session->params.time_limit));
@@ -449,6 +454,9 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
 
   if (key == HdCyclesRenderSettingsTokens->stageMetersPerUnit) {
     return VtValue(_renderParam->GetStageMetersPerUnit());
+  }
+  if (key == HdCyclesRenderSettingsTokens->stageUpAxis) {
+    return VtValue(_renderParam->GetStageUpAxis());
   }
   if (key == HdCyclesRenderSettingsTokens->device) {
     return VtValue(TfToken(Device::string_from_type(session->params.device.type)));
